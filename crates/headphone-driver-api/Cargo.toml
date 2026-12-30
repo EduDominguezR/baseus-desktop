@@ -1,0 +1,9 @@
+[package]
+name = "headphone-driver-api"
+description = "Driver and notification-based session API for Bluetooth ANC headphones"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

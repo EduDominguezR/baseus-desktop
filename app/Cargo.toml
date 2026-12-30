@@ -1,13 +1,21 @@
 ﻿[package]
 name = "audifonos-baseus"
-description = "Control simple para los audífonos Baseus Bass BP1 Pro ANC"
+description = "Control de audífonos Bluetooth para Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["driver-baseus", "device-images"]
+device-images = []
+driver-baseus = ["dep:baseus-protocol"]
+driver-tozo = ["dep:tozo-driver"]
+driver-soundpeats = ["dep:soundpeats-driver"]
+driver-redmi = ["baseus-transport/redmi"]
+driver-airpods = ["baseus-transport/airpods"]
+driver-generic = ["baseus-transport/generic-mock-profiles", "soundpeats-driver/gaia"]
+pop-island = ["baseus-transport/connection-events"]
 # Lets `--mock` run the whole UI without the earbuds.
 mock = ["baseus-transport/mock"]
 
@@ -16,15 +24,16 @@ name = "AudifonosBaseus"
 path = "src/main.rs"
 
 [dependencies]
-baseus-protocol.workspace = true
+headphone-driver-api.workspace = true
+baseus-protocol = { workspace = true, optional = true }
+tozo-driver = { workspace = true, optional = true }
+soundpeats-driver = { workspace = true, optional = true }
 baseus-transport.workspace = true
 eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "accesskit",
-    "default_fonts",
     "system_fonts",
 ] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror.workspace = true
@@ -34,6 +43,7 @@ winreg = "0.56"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

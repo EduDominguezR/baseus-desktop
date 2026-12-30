@@ -34,6 +34,10 @@ const TRAY_ID: u32 = 1;
 struct Callbacks {
     open: Box<dyn Fn() + Send>,
     quit: Box<dyn Fn() + Send>,
+    #[cfg(feature = "pop-island")]
+    connection_alerts: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "pop-island")]
+    alerts_changed: Box<dyn Fn() + Send>,
 }
 
 static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
@@ -75,11 +79,17 @@ impl TrayHandle {
 pub fn spawn(
     open: impl Fn() + Send + 'static,
     quit: impl Fn() + Send + 'static,
+    #[cfg(feature = "pop-island")] connection_alerts: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "pop-island")] alerts_changed: impl Fn() + Send + 'static,
 ) -> Option<TrayHandle> {
     if let Ok(mut slot) = CALLBACKS.lock() {
         *slot = Some(Callbacks {
             open: Box::new(open),
             quit: Box::new(quit),
+            #[cfg(feature = "pop-island")]
+            connection_alerts,
+            #[cfg(feature = "pop-island")]
+            alerts_changed: Box::new(alerts_changed),
         });
     } else {
         return None;
@@ -137,7 +147,7 @@ unsafe fn create_window() -> Option<HWND> {
     let mut data = icon_data(window, load_icon(instance));
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_TRAYICON;
-    data.szTip = wide("Audífonos Baseus");
+    data.szTip = wide("Audífonos");
     if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
         return None;
     }
@@ -213,6 +223,23 @@ unsafe fn show_menu(window: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Abrir"));
+    #[cfg(feature = "pop-island")]
+    if CALLBACKS.lock().ok().is_some_and(|callbacks| {
+        callbacks.as_ref().is_some_and(|callbacks| {
+            callbacks
+                .connection_alerts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }) {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_CHECKED,
+            3,
+            w!("Mostrar aviso al conectar"),
+        );
+    } else {
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Mostrar aviso al conectar"));
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Salir"));
 
@@ -235,6 +262,17 @@ unsafe fn show_menu(window: HWND) {
     match selected.0 {
         1 => run_open(),
         2 => run_quit(),
+        #[cfg(feature = "pop-island")]
+        3 => {
+            if let Ok(callbacks) = CALLBACKS.lock() {
+                if let Some(callbacks) = callbacks.as_ref() {
+                    callbacks
+                        .connection_alerts
+                        .fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                    (callbacks.alerts_changed)();
+                }
+            }
+        }
         _ => {}
     }
 }

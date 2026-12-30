@@ -347,11 +347,13 @@ dependencies = [
  "baseus-protocol",
  "baseus-transport",
  "eframe",
- "image",
+ "headphone-driver-api",
  "serde",
  "serde_json",
+ "soundpeats-driver",
  "thiserror 2.0.21",
  "tokio",
+ "tozo-driver",
  "windows",
  "winreg",
 ]
@@ -366,6 +368,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "baseus-protocol"
 version = "0.1.0"
 dependencies = [
+ "headphone-driver-api",
  "thiserror 2.0.21",
 ]
 
@@ -374,9 +377,11 @@ name = "baseus-transport"
 version = "0.1.0"
 dependencies = [
  "baseus-protocol",
+ "headphone-driver-api",
  "thiserror 2.0.21",
  "tokio",
  "windows",
+ "windows-collections",
 ]
 
 [[package]]
@@ -820,7 +825,6 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
- "epaint_default_fonts",
  "font-types",
  "harfrust",
  "log",
@@ -835,12 +839,6 @@ dependencies = [
  "unicode-segmentation",
  "vello_cpu",
 ]
-
-[[package]]
-name = "epaint_default_fonts"
-version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
 
 [[package]]
 name = "equivalent"
@@ -1199,6 +1197,10 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "foldhash",
 ]
+
+[[package]]
+name = "headphone-driver-api"
+version = "0.1.0"
 
 [[package]]
 name = "hermit-abi"
@@ -2380,6 +2382,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundpeats-driver"
+version = "0.1.0"
+dependencies = [
+ "headphone-driver-api",
+]
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2518,6 +2527,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tozo-driver"
+version = "0.1.0"
+dependencies = [
+ "headphone-driver-api",
 ]
 
 [[package]]

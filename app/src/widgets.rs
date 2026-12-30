@@ -583,12 +583,12 @@ pub fn battery_tile(
     ui: &mut Ui,
     width: f32,
     label: &str,
-    level: Option<baseus_protocol::BatteryLevel>,
+    level: Option<headphone_driver_api::BatteryReading>,
     charging: bool,
     is_bud: bool,
     lit: f32,
 ) {
-    use baseus_protocol::BatteryLevel;
+    use headphone_driver_api::BatteryReading as BatteryLevel;
 
     if theme::is_sonoma() {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::hover());
@@ -627,7 +627,7 @@ pub fn battery_tile(
 
         let value_top = rect.top() + 21.0;
         match level {
-            Some(BatteryLevel::Level(value)) => {
+            Some(BatteryLevel::Percent(value)) => {
                 painter.text(
                     egui::pos2(rect.left() + 9.0, value_top),
                     Align2::LEFT_TOP,
@@ -684,7 +684,7 @@ pub fn battery_tile(
 
     let value_top = rect.top() + 13.0;
     match level {
-        Some(BatteryLevel::Level(percent)) => {
+        Some(BatteryLevel::Percent(percent)) => {
             let color = theme::battery_color(percent);
             painter.text(
                 egui::pos2(rect.left(), value_top),

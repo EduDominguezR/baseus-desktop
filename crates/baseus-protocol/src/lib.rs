@@ -12,6 +12,8 @@ mod framing;
 mod model;
 mod types;
 
+pub mod adapter;
+
 pub use commands::Command;
 pub use framing::{Frame, FrameError, NOTIFY_MAGIC, WRITE_MAGIC};
 pub use model::{Bp1ProAnc, DecodeError};

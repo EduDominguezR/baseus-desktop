@@ -65,12 +65,12 @@ BLOCK "StringFileInfo"
 {{
 BLOCK "040904b0"
 {{
-VALUE "FileDescription", "Control para audífonos Baseus Bass BP1 Pro ANC"
+ VALUE "FileDescription", "Control para audífonos Bluetooth"
 VALUE "FileVersion", "{version}"
 VALUE "InternalName", "AudifonosBaseus"
 VALUE "LegalCopyright", "MIT. Basado en baseus-desktop."
 VALUE "OriginalFilename", "AudifonosBaseus.exe"
-VALUE "ProductName", "Audífonos Baseus"
+ VALUE "ProductName", "Audífonos"
 VALUE "ProductVersion", "{version}"
 }}
 }}

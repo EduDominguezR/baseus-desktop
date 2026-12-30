@@ -2,8 +2,14 @@
 
 mod app;
 mod autostart;
-mod icon;
+#[cfg(feature = "device-images")]
+mod device_images;
+#[cfg(any(feature = "device-images", feature = "pop-island"))]
+mod device_profile;
+mod drivers;
 mod icons;
+#[cfg(feature = "pop-island")]
+mod island;
 mod meta;
 mod settings;
 mod single;
@@ -16,10 +22,73 @@ use meta::WINDOW_TITLE;
 
 const MAX_CRASH_BYTES: usize = 64 * 1024;
 
+pub(crate) fn hide_main_window() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowThreadProcessId, ShowWindow, SW_HIDE,
+        };
+        let title: Vec<u16> = WINDOW_TITLE.encode_utf16().chain(Some(0)).collect();
+        if let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+pub(crate) fn custom_window_border(title: &str) {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        // The transparent viewport paints its own single rounded edge, not DWM's second outline.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != std::process::id() {
+                    return;
+                }
+                let color: u32 = 0xfffffffe;
+                let corner: u32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&color as *const u32).cast(),
+                    4,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&corner as *const u32).cast(),
+                    4,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = title;
+}
+
 fn main() -> eframe::Result<()> {
     install_crash_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mock = args.iter().any(|arg| arg == "--mock") || std::env::var_os("BASEUS_MOCK").is_some();
+    let mock = args
+        .iter()
+        .find_map(|arg| {
+            arg.strip_prefix("--mock=")
+                .or_else(|| (arg == "--mock").then_some("driver"))
+        })
+        .or_else(|| std::env::var_os("BASEUS_MOCK").map(|_| "driver"))
+        .map(str::to_owned);
     let start_hidden = args.iter().any(|arg| arg == "--tray");
     let debug = args.iter().any(|arg| arg == "--debug")
         || std::env::var_os("BASEUS_DEBUG").is_some_and(|value| value.to_string_lossy() == "1");
@@ -30,9 +99,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    autostart::sync_path();
+    if mock.is_none() && !cfg!(debug_assertions) {
+        autostart::sync_path();
+    }
 
-    let icon = icon::rgba(64);
+    let icon: &[u8; 64 * 64 * 4] = include_bytes!("../assets/icon-64.rgba");
     let viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_app_id("AudifonosBaseus")
@@ -43,7 +114,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_icon(egui::IconData {
-            rgba: icon,
+            rgba: icon.to_vec(),
             width: 64,
             height: 64,
         })
@@ -61,8 +132,12 @@ fn main() -> eframe::Result<()> {
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::BaseusApp::new(cc, mock, start_hidden, debug))
-                as Box<dyn eframe::App>)
+            Ok(Box::new(app::BaseusApp::new(
+                cc,
+                mock.as_deref(),
+                start_hidden,
+                debug,
+            )) as Box<dyn eframe::App>)
         }),
     )
 }
@@ -125,7 +200,7 @@ fn show_crash_dialog() {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let title: Vec<u16> = "Audifonos Baseus"
+    let title: Vec<u16> = WINDOW_TITLE
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();

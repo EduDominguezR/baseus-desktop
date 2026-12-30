@@ -16,8 +16,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release
-        run: cargo build --release -p audifonos-baseus --no-default-features
+      - name: Build releases and check size
+        shell: pwsh
+        run: |
+          $complete = 'driver-baseus,driver-tozo,driver-soundpeats,driver-redmi,driver-airpods,driver-generic,pop-island,device-images'
+          foreach ($features in 'driver-baseus', 'driver-baseus,driver-redmi', 'driver-baseus,driver-airpods', 'driver-baseus,driver-generic', 'pop-island', 'device-images', $complete) {
+            cargo build --locked --release -p audifonos-baseus --no-default-features --features $features
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $bytes = (Get-Item target/release/AudifonosBaseus.exe).Length
+            Write-Host "${features}: $bytes bytes"
+            if ($bytes -gt 8000000) { throw "AudifonosBaseus.exe exceeds 8 MB ($features)" }
+          }
 
       - name: Package and checksum
         shell: pwsh

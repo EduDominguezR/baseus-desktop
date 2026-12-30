@@ -26,28 +26,42 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Lints sin el modo simulación
-        run: cargo clippy -p audifonos-baseus --no-default-features -- -D warnings
-
-      - name: Lints con el modo simulación
-        run: cargo clippy --workspace --all-targets --features audifonos-baseus/mock -- -D warnings
+      - name: Lints con todos los drivers y simulación
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Pruebas
-        run: cargo test --workspace --features audifonos-baseus/mock
+        run: cargo test --locked --workspace --all-features
+
+      - name: Pruebas predeterminadas
+        run: cargo test --locked --workspace
+
+      - name: Pruebas con Baseus y simulación
+        run: cargo test --locked --workspace --features audifonos-baseus/mock
+
+      - name: Pruebas de combinaciones opcionales
+        shell: pwsh
+        run: |
+          foreach ($features in 'driver-baseus,driver-redmi', 'driver-baseus,driver-airpods', 'driver-baseus,driver-generic', 'driver-baseus,pop-island', 'driver-baseus,device-images', 'driver-tozo', 'driver-soundpeats') {
+            cargo test --locked -p audifonos-baseus --no-default-features --features "$features,mock"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Compilar release
-        run: cargo build --release -p audifonos-baseus --no-default-features
+        run: cargo build --locked --release -p audifonos-baseus --no-default-features --features driver-baseus,driver-tozo,driver-soundpeats,driver-redmi,driver-airpods,driver-generic,pop-island,device-images
 
       - name: Preparar el artefacto
         shell: pwsh
         run: |
+          $assets = (Get-ChildItem assets/devices -File | Measure-Object Length -Sum).Sum
+          if ($assets -ge 50000) { throw "Device assets must weigh less than 50 KB" }
+          $exe = Get-Item target/release/AudifonosBaseus.exe
+          if ($exe.Length -gt 8000000) { throw "AudifonosBaseus.exe exceeds 8 MB" }
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/AudifonosBaseus.exe dist/AudifonosBaseus.exe
-          $hash = (Get-FileHash dist/AudifonosBaseus.exe -Algorithm SHA256).Hash.ToLower()
+          Copy-Item $exe.FullName dist/AudifonosBaseus.exe
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
           "$hash  AudifonosBaseus.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
-          Get-Item dist/AudifonosBaseus.exe | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v4
         with:

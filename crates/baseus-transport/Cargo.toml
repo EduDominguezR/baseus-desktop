@@ -1,6 +1,6 @@
 ﻿[package]
 name = "baseus-transport"
-description = "Windows BLE GATT transport for Baseus earbuds, plus a simulated device"
+description = "BLE GATT and RFCOMM transport for the headphone drivers, plus a simulated device"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,15 +8,24 @@ license.workspace = true
 
 [features]
 default = []
-# Compiles the simulated earbuds used to exercise the UI without hardware.
+connection-events = []
+redmi = []
+generic-mock-profiles = []
+airpods = ["windows/Win32_Devices_DeviceAndDriverInstallation", "windows/Win32_System_IO", "windows/Win32_Storage_FileSystem"]
+# Compiles the simulated device used to exercise the UI without hardware.
 mock = []
 
 [dependencies]
-baseus-protocol.workspace = true
+headphone-driver-api.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
 
+[dev-dependencies]
+baseus-protocol.workspace = true
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(windows)'.dependencies]
+windows-collections = "0.3"
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
@@ -24,6 +33,8 @@ windows = { version = "0.62", features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Bluetooth_Rfcomm",
     "Devices_Enumeration",
+    "Networking_Sockets",
     "Win32_System_WinRT",
 ] }

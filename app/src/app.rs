@@ -3,13 +3,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use baseus_protocol::{
-    AncMode, BatteryLevel, Command, DeviceEvent, EqPreset, ANC_MAX_LEVEL, ANC_MIN_LEVEL,
-};
 use baseus_transport::{Event, Request, Worker};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Pos2, Rect, RichText, Stroke,
     TextureHandle, Ui, Vec2,
+};
+use headphone_driver_api::{
+    AncLevelRange, AncMode, BatteryReading, Capabilities, DeviceEvent, DriverRegistry, EqIcon,
+    Request as DriverRequest,
 };
 
 use crate::icons;
@@ -30,9 +31,11 @@ enum Conn {
 
 #[derive(Clone, Copy, Default)]
 struct Battery {
-    left: Option<BatteryLevel>,
-    right: Option<BatteryLevel>,
-    case: Option<BatteryLevel>,
+    global: Option<BatteryReading>,
+    lid_open: Option<bool>,
+    left: Option<BatteryReading>,
+    right: Option<BatteryReading>,
+    case: Option<BatteryReading>,
     case_charging: bool,
 }
 
@@ -45,7 +48,7 @@ struct BarAnim {
 }
 
 /// The UI's optimistic EQ choice wins for 1 s, except when the device confirms it.
-fn eq_event_allowed(incoming: EqPreset, guard: Option<(EqPreset, Instant)>, now: Instant) -> bool {
+fn eq_event_allowed(incoming: u8, guard: Option<(u8, Instant)>, now: Instant) -> bool {
     guard.is_none_or(|(selected, until)| now >= until || incoming == selected)
 }
 
@@ -56,8 +59,20 @@ fn should_schedule_wake(hidden: bool, minimized: bool) -> bool {
 
 pub struct BaseusApp {
     worker: Worker,
+    registry: Arc<DriverRegistry>,
     queue: Arc<Mutex<VecDeque<Event>>>,
     conn: Conn,
+    /// Driver that connected and the stable key of the device instance.
+    driver_id: String,
+    device_key: Option<String>,
+    #[cfg(any(feature = "device-images", feature = "pop-island"))]
+    device_address: Option<u64>,
+    windows_audio: Option<(headphone_driver_api::DeviceInfo, bool)>,
+    control_online: bool,
+    /// Model name and capabilities of the driver that connected.
+    model: String,
+    capabilities: Capabilities,
+    restores_settings: bool,
     battery: Battery,
     /// `None` until the device reports a mode.
     anc: Option<AncMode>,
@@ -65,9 +80,9 @@ pub struct BaseusApp {
     level_byte: u8,
     /// Sonoma's sliding ANC pill position, in option index units.
     anc_pill: f32,
-    eq: EqPreset,
+    eq: u8,
     /// Optimistic EQ selection stays authoritative for a short window.
-    eq_guard: Option<(EqPreset, Instant)>,
+    eq_guard: Option<(u8, Instant)>,
     /// `None` until the device reports the switch position.
     game: Option<bool>,
     autostart: bool,
@@ -91,16 +106,22 @@ pub struct BaseusApp {
     /// Cached age label, rebuilt only when the displayed second changes.
     last_battery_text: String,
     last_battery_second: u64,
-    /// The connection toast, tracked so a second one cannot stack on top.
-    notification_viewport: Option<egui::ViewportId>,
-    notification_opened: Option<Instant>,
-    notification_pending: bool,
-    toast_conexion_mostrado: bool,
-    notification_dismissed: Arc<AtomicBool>,
+    #[cfg(feature = "pop-island")]
+    island: crate::island::Island,
+    #[cfg(any(feature = "device-images", feature = "pop-island"))]
+    audio_family: baseus_transport::AudioFamily,
+    #[cfg(feature = "device-images")]
+    device_image: crate::device_images::DeviceImage,
+    #[cfg(feature = "pop-island")]
+    island_notice: Option<(String, crate::island::Snapshot)>,
+    #[cfg(feature = "pop-island")]
+    island_pending: Option<Instant>,
+    #[cfg(feature = "pop-island")]
+    connection_alerts: Arc<AtomicBool>,
     /// Device has not acknowledged the last ANC/EQ write yet.
     sync_until: Option<Instant>,
     /// Equalizer row split: 0 = left card wide, 1 = right card wide, 0.5 = even.
-    eq_shift: [f32; 2],
+    eq_shift: Vec<f32>,
     grain: TextureHandle,
     quit: Arc<AtomicBool>,
     tray: Option<TrayHandle>,
@@ -114,17 +135,22 @@ pub struct BaseusApp {
 
 /// Starts the radio thread. The mock is a development aid: release builds are
 /// compiled without the feature and always talk to real hardware.
-fn start_worker(mock: bool, events: tokio::sync::mpsc::UnboundedSender<Event>) -> Worker {
+fn start_worker(
+    mock: Option<&str>,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    registry: Arc<DriverRegistry>,
+    start_hidden: bool,
+) -> Worker {
     #[cfg(feature = "mock")]
-    if mock {
-        return baseus_transport::spawn_mock(events);
+    if let Some(profile) = mock {
+        return baseus_transport::spawn_mock(events, registry, profile);
     }
     #[cfg(not(feature = "mock"))]
-    let _ = mock;
+    let _ = (mock, registry.clone());
 
     // Keep a sender for the failure path: spawn_real consumes its own.
     let fallback = events.clone();
-    match Worker::spawn_real(events) {
+    match Worker::spawn_real(events, registry, start_hidden) {
         Ok(worker) => worker,
         Err(error) => Worker::spawn_failed(fallback, error.to_string()),
     }
@@ -133,18 +159,19 @@ fn start_worker(mock: bool, events: tokio::sync::mpsc::UnboundedSender<Event>) -
 impl BaseusApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        mock: bool,
+        mock: Option<&str>,
         start_hidden: bool,
         debug: bool,
     ) -> Self {
         let settings = settings::load();
+        crate::custom_window_border("Audífonos");
         theme::set_style(settings.style);
         theme::install_fonts(&cc.egui_ctx);
         theme::apply_style(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(1.0);
 
+        let registry = crate::drivers::registry();
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = start_worker(mock, events_tx);
 
         // The radio thread never touches egui. A tiny bridge moves events into a
         // queue and asks for a repaint, which is the only cross-thread wake-up.
@@ -174,6 +201,8 @@ impl BaseusApp {
         let open_ctx = cc.egui_ctx.clone();
         let quit_ctx = cc.egui_ctx.clone();
         let quit_flag = Arc::clone(&quit);
+        #[cfg(feature = "pop-island")]
+        let connection_alerts = Arc::new(AtomicBool::new(settings.connection_alerts));
         let tray = crate::tray::spawn(
             move || {
                 tray_hidden.store(false, Ordering::Relaxed);
@@ -186,13 +215,32 @@ impl BaseusApp {
                 quit_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 quit_ctx.request_repaint();
             },
+            #[cfg(feature = "pop-island")]
+            Arc::clone(&connection_alerts),
+            #[cfg(feature = "pop-island")]
+            {
+                let ctx = cc.egui_ctx.clone();
+                move || ctx.request_repaint()
+            },
         );
 
-        let settings = settings::load();
         let autostart = crate::autostart::is_enabled();
-        let saved_anc = anc_from_byte(settings.anc_mode);
-        let saved_eq = EqPreset::from_byte(settings.eq_preset).unwrap_or_default();
-        let saved_game = settings.game_mode;
+        let first_driver = registry.drivers().next();
+        let driver_id = first_driver
+            .map(|driver| driver.id().to_owned())
+            .unwrap_or_default();
+        let model = first_driver
+            .map(|driver| driver.model().to_owned())
+            .unwrap_or_else(|| "Audífonos".to_owned());
+        let capabilities = first_driver
+            .map(|driver| driver.capabilities())
+            .unwrap_or_default();
+        let restores_settings = first_driver.is_some_and(|driver| driver.restores_settings());
+        let device = settings.device(None, &driver_id);
+        let saved_anc = supported_anc(&capabilities, anc_from_byte(device.anc_mode));
+        let saved_eq = supported_eq(&capabilities, device.eq_preset);
+        let saved_level = clamp_level(device.anc_level, capabilities.anc_level);
+        let saved_game = device.game_mode && capabilities.game_mode;
 
         if start_hidden && tray.is_none() {
             // Hiding without a tray icon would leave the app unreachable.
@@ -200,20 +248,33 @@ impl BaseusApp {
                 .send_viewport_cmd(egui::ViewportCommand::Visible(true));
             hidden.store(false, Ordering::Relaxed);
         }
+        let worker = start_worker(
+            mock,
+            events_tx,
+            Arc::clone(&registry),
+            hidden.load(Ordering::Relaxed),
+        );
 
         let grain = widgets::grain(&cc.egui_ctx);
+        let anc_pill = anc_pill_index(&capabilities, saved_anc);
         Self {
             worker,
+            registry,
             queue,
             conn: Conn::Scanning,
+            driver_id,
+            device_key: None,
+            #[cfg(any(feature = "device-images", feature = "pop-island"))]
+            device_address: None,
+            windows_audio: None,
+            control_online: false,
+            model,
+            capabilities,
+            restores_settings,
             battery: Battery::default(),
             anc: Some(saved_anc),
-            level_byte: settings.anc_level,
-            anc_pill: match saved_anc {
-                AncMode::Off => 0.0,
-                AncMode::Anc => 1.0,
-                AncMode::Transparency => 2.0,
-            },
+            level_byte: saved_level,
+            anc_pill,
             eq: saved_eq,
             eq_guard: None,
             game: Some(saved_game),
@@ -232,13 +293,20 @@ impl BaseusApp {
             battery_seen: [false; 3],
             last_battery_text: String::new(),
             last_battery_second: u64::MAX,
-            notification_viewport: None,
-            notification_opened: None,
-            notification_pending: false,
-            toast_conexion_mostrado: false,
-            notification_dismissed: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "pop-island")]
+            island: Default::default(),
+            #[cfg(any(feature = "device-images", feature = "pop-island"))]
+            audio_family: baseus_transport::AudioFamily::Standard,
+            #[cfg(feature = "device-images")]
+            device_image: Default::default(),
+            #[cfg(feature = "pop-island")]
+            island_notice: None,
+            #[cfg(feature = "pop-island")]
+            island_pending: None,
+            #[cfg(feature = "pop-island")]
+            connection_alerts,
             sync_until: None,
-            eq_shift: [0.0, 0.5],
+            eq_shift: vec![0.0, 0.5],
             grain,
             quit,
             tray,
@@ -251,17 +319,29 @@ impl BaseusApp {
         }
     }
 
-    fn send(&self, command: Command) {
-        self.worker.request(Request::Send(command));
+    fn send(&self, request: DriverRequest) {
+        self.worker.request(Request::Send(request));
     }
 
     fn push_anc(&mut self) {
         let Some(mode) = self.anc else {
             return;
         };
-        self.send(Command::SetAnc {
+        self.send_anc(mode);
+    }
+
+    fn select_anc(&mut self, mode: AncMode) {
+        if self.restores_settings {
+            self.anc = Some(mode);
+            self.remember_anc(mode);
+        }
+        self.send_anc(mode);
+    }
+
+    fn send_anc(&mut self, mode: AncMode) {
+        self.send(DriverRequest::SetAnc {
             mode,
-            level: self.level_byte,
+            level: self.capabilities.anc_level.map(|_| self.level_byte),
         });
         self.mark_sync();
     }
@@ -280,34 +360,62 @@ impl BaseusApp {
         }
     }
 
-    fn remember_anc(&mut self, mode: AncMode) {
-        let byte = mode.mode_byte();
-        if self.settings.anc_mode != byte {
-            self.settings.anc_mode = byte;
+    fn update_device(&mut self, change: impl FnOnce(&mut settings::DeviceSettings) -> bool) {
+        let key = self.device_key.clone();
+        let driver = self.driver_id.clone();
+        let changed = {
+            let entry = self.settings.device_mut(key.as_deref(), &driver);
+            change(entry)
+        };
+        if changed {
             self.persist();
         }
     }
 
-    fn remember_eq(&mut self, preset: EqPreset) {
-        let byte = preset.to_byte();
-        if self.settings.eq_preset != byte {
-            self.settings.eq_preset = byte;
-            self.persist();
-        }
+    fn remember_anc(&mut self, mode: AncMode) {
+        let byte = anc_to_byte(mode);
+        self.update_device(|device| {
+            if device.anc_mode != byte {
+                device.anc_mode = byte;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn remember_eq(&mut self, preset: u8) {
+        self.update_device(|device| {
+            if device.eq_preset != preset {
+                device.eq_preset = preset;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn remember_game(&mut self, on: bool) {
-        if self.settings.game_mode != on {
-            self.settings.game_mode = on;
-            self.persist();
-        }
+        self.update_device(|device| {
+            if device.game_mode != on {
+                device.game_mode = on;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn remember_level(&mut self) {
-        if self.settings.anc_level != self.level_byte {
-            self.settings.anc_level = self.level_byte;
-            self.persist();
-        }
+        let level = self.level_byte;
+        self.update_device(|device| {
+            if device.anc_level != level {
+                device.anc_level = level;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn start_find(&mut self) {
@@ -323,39 +431,107 @@ impl BaseusApp {
         }
     }
 
-    fn drive_notification(&mut self, ctx: &egui::Context, now: Instant) {
-        if let Some(id) = self.notification_viewport {
-            let expired = self.notification_opened.is_some_and(|opened| {
-                now.saturating_duration_since(opened) >= Duration::from_secs(4)
-            });
-            let dismissed = self.notification_dismissed.load(Ordering::Relaxed);
-            if expired || dismissed || self.conn != Conn::Connected {
-                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Close);
-                self.notification_viewport = None;
-                self.notification_opened = None;
-                self.notification_dismissed.store(false, Ordering::Relaxed);
+    #[cfg(feature = "pop-island")]
+    fn set_connection_alerts(&mut self, enabled: bool) {
+        self.settings.connection_alerts = enabled;
+        if !enabled {
+            self.island_pending = None;
+            self.island_notice = None;
+        }
+        self.persist();
+    }
+
+    #[cfg(feature = "pop-island")]
+    fn queue_island(
+        &mut self,
+        key: String,
+        name: String,
+        family: baseus_transport::AudioFamily,
+        battery: Option<u8>,
+        anc: Option<AncMode>,
+        headphones: bool,
+    ) {
+        use crate::device_profile::DeviceProfile;
+        use crate::island::Snapshot;
+        if !self.settings.connection_alerts
+            || self.island_pending.is_some()
+            || self.island.is_active()
+        {
+            return;
+        }
+        self.island_notice = Some((
+            key,
+            Snapshot {
+                style: DeviceProfile::from_connection(family, "", &name, headphones),
+                name,
+                readings: [battery, None, None, None],
+                anc,
+                lid_open: None,
+            },
+        ));
+        self.island_pending = Some(Instant::now() + Duration::from_millis(1500));
+    }
+
+    #[cfg(feature = "pop-island")]
+    fn drive_island(&mut self, ctx: &egui::Context, now: Instant) {
+        use crate::island::Snapshot;
+
+        if self.island_pending.is_none() && !self.island.is_active() {
+            return;
+        }
+
+        let mut readings = [
+            self.battery.global,
+            self.battery.left,
+            self.battery.right,
+            self.battery.case,
+        ]
+        .map(|reading| reading.and_then(BatteryReading::percent));
+        if readings[1..].iter().any(Option::is_some) {
+            readings[0] = None;
+        }
+        let anc = self
+            .anc
+            .filter(|mode| self.capabilities.modes().contains(mode));
+        let current = (self.conn == Conn::Connected).then(|| Snapshot {
+            name: self.model.clone(),
+            style: self.device_profile(),
+            readings,
+            anc,
+            lid_open: self.battery.lid_open,
+        });
+        if let Some((key, notice)) = &mut self.island_notice {
+            if self.device_key.as_ref() == Some(key) {
+                if let Some(current) = &current {
+                    notice.readings = current.readings;
+                    notice.anc = current.anc;
+                    notice.lid_open = current.lid_open;
+                    if current.style != crate::device_profile::DeviceProfile::Generic
+                        || !self.driver_id.is_empty()
+                    {
+                        notice.style = current.style;
+                    }
+                }
             }
         }
-        let mut opened_now = false;
-        if self.notification_pending && self.notification_viewport.is_none() {
-            self.notification_pending = false;
-            self.notification_viewport =
-                Some(egui::ViewportId::from_hash_of("baseus-connected-toast"));
-            self.notification_opened = Some(now);
-            self.notification_dismissed.store(false, Ordering::Relaxed);
-            opened_now = true;
+        let snapshot = self
+            .island_notice
+            .as_ref()
+            .map(|(_, snapshot)| snapshot.clone());
+        if let Some(deadline) = self.island_pending {
+            let ready = snapshot
+                .as_ref()
+                .is_some_and(|s| s.readings.iter().any(Option::is_some));
+            if now >= deadline || ready {
+                self.island_pending = None;
+                if let Some(snapshot) = &snapshot {
+                    self.island.show(now, snapshot.clone());
+                }
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
         }
-        let Some(id) = self.notification_viewport else {
-            return;
-        };
-        let battery = self.battery;
-        let dismissed = Arc::clone(&self.notification_dismissed);
-        ctx.show_viewport_deferred(id, notification_builder(ctx), move |ui, _| {
-            notification_ui(ui, battery, &dismissed);
-        });
-        if opened_now {
-            ctx.request_repaint_of(id);
-        }
+        self.island.draw(ctx, now, snapshot);
     }
 
     fn check_low_battery(&mut self, side: &str, index: usize, percent: u8) {
@@ -390,75 +566,184 @@ impl BaseusApp {
 
     fn apply(&mut self, event: Event, ctx: &egui::Context) {
         match event {
-            Event::Scanning => self.conn = Conn::Scanning,
-            Event::Connected => {
+            Event::DeviceConnected {
+                name,
+                address,
+                family,
+                battery,
+                anc_mode,
+                headphones,
+                ..
+            } => {
+                #[cfg(feature = "pop-island")]
+                self.queue_island(
+                    format!("{address:012x}"),
+                    name,
+                    family,
+                    battery,
+                    anc_mode,
+                    headphones,
+                );
+                #[cfg(not(feature = "pop-island"))]
+                let _ = (name, address, family, battery, anc_mode, headphones);
+            }
+            Event::DeviceDisconnected(address) => {
+                #[cfg(feature = "pop-island")]
+                if self
+                    .island_notice
+                    .as_ref()
+                    .is_some_and(|(key, _)| key == &format!("{address:012x}"))
+                {
+                    self.island_notice = None;
+                    self.island_pending = None;
+                }
+                let _ = address;
+            }
+            Event::WindowsAudio(info) => {
+                let had_windows_audio = self.windows_audio.is_some();
+                self.windows_audio = info;
+                if !self.control_online {
+                    if let Some((info, _)) = self.windows_audio.clone() {
+                        let family = baseus_transport::AudioFamily::classify(&info);
+                        self.show_audio(info, family);
+                    } else if had_windows_audio {
+                        self.conn = Conn::Disconnected;
+                        self.reset_device_state();
+                    }
+                }
+            }
+            Event::Scanning => {
+                if self.windows_audio.is_none() {
+                    self.conn = Conn::Scanning;
+                }
+            }
+            Event::Connected(info) => {
+                self.reset_device_state();
+                self.control_online = true;
                 self.conn = Conn::Connected;
                 self.low_battery_notified = [false; 2];
-                self.anc = Some(anc_from_byte(self.settings.anc_mode));
-                self.level_byte = self.settings.anc_level;
-                self.eq = EqPreset::from_byte(self.settings.eq_preset).unwrap_or_default();
-                self.game = Some(self.settings.game_mode);
+                self.device_key = Some(info.key());
+                #[cfg(any(feature = "device-images", feature = "pop-island"))]
+                {
+                    self.device_address = info.address;
+                }
+                if let Some(driver) = self.registry.resolve(&info) {
+                    self.driver_id = driver.id().to_owned();
+                    self.model = if driver.requires_response() {
+                        info.name.unwrap_or_else(|| driver.model().to_owned())
+                    } else {
+                        driver.model().to_owned()
+                    };
+                    self.capabilities = driver.capabilities();
+                    self.restores_settings = driver.restores_settings();
+                }
+                let device = self
+                    .settings
+                    .device(self.device_key.as_deref(), &self.driver_id);
+                self.anc = self
+                    .restores_settings
+                    .then(|| supported_anc(&self.capabilities, anc_from_byte(device.anc_mode)));
+                self.level_byte = clamp_level(device.anc_level, self.capabilities.anc_level);
+                self.eq = supported_eq(&self.capabilities, device.eq_preset);
+                self.game = self
+                    .restores_settings
+                    .then_some(device.game_mode && self.capabilities.game_mode);
                 self.settings_restored = false;
             }
+            Event::AudioConnected(info, family) => {
+                self.control_online = false;
+                self.show_audio(info, family);
+            }
             Event::NotFound => {
-                self.conn = Conn::NotFound;
-                self.reset_device_state();
+                self.control_unavailable(Conn::NotFound);
             }
             Event::Disconnected => {
-                self.conn = Conn::Disconnected;
-                self.reset_device_state();
+                self.control_unavailable(Conn::Disconnected);
             }
             Event::Failed(message) => {
-                self.conn = Conn::Failed(message);
-                self.reset_device_state();
+                self.control_unavailable(Conn::Failed(message));
             }
             Event::Device(device) => match device {
-                DeviceEvent::Battery(state) => {
-                    let now = Instant::now();
-                    self.battery.left = Some(state.left);
-                    self.battery.right = Some(state.right);
-                    self.animate_bar(0, lit_for(Some(state.left)));
-                    self.animate_bar(1, lit_for(Some(state.right)));
-                    self.battery_updated = Some(now);
-                    if self.conn == Conn::Connected && !self.toast_conexion_mostrado {
-                        self.toast_conexion_mostrado = true;
-                        if self.notification_viewport.is_none() {
-                            self.notification_pending = true;
-                        }
+                DeviceEvent::GlobalBattery(level) => {
+                    self.capabilities.battery.get_or_insert_default().global = true;
+                    self.battery.global = Some(BatteryReading::Percent(level));
+                    self.battery_updated = Some(Instant::now());
+                }
+                DeviceEvent::LidOpen(open) => {
+                    self.battery.lid_open = Some(open);
+                }
+                DeviceEvent::AncControl(enabled) => {
+                    self.capabilities.anc_modes = enabled.then(|| AncMode::UI_MODES.to_vec());
+                    if !enabled {
+                        self.anc = None;
+                        self.sync_until = None;
                     }
-                    if let BatteryLevel::Level(percent) = state.left {
+                }
+                DeviceEvent::Battery { left, right } => {
+                    if !self.restores_settings && (left.is_some() || right.is_some()) {
+                        let caps = self.capabilities.battery.get_or_insert_default();
+                        caps.left |= left.is_some();
+                        caps.right |= right.is_some();
+                    }
+                    let now = Instant::now();
+                    self.battery.left = left;
+                    self.battery.right = right;
+                    self.animate_bar(0, lit_for(left));
+                    self.animate_bar(1, lit_for(right));
+                    self.battery_updated = Some(now);
+                    if let Some(BatteryReading::Percent(percent)) = left {
                         self.check_low_battery("Izquierdo", 0, percent);
                     }
-                    if let BatteryLevel::Level(percent) = state.right {
+                    if let Some(BatteryReading::Percent(percent)) = right {
                         self.check_low_battery("Derecho", 1, percent);
                     }
-                    if !self.settings_restored {
-                        let mode = anc_from_byte(self.settings.anc_mode);
-                        let level = self.settings.anc_level;
-                        let eq = EqPreset::from_byte(self.settings.eq_preset).unwrap_or_default();
-                        let game = self.settings.game_mode;
+                    if self.restores_settings && !self.settings_restored {
+                        let device = self
+                            .settings
+                            .device(self.device_key.as_deref(), &self.driver_id);
+                        let mode =
+                            supported_anc(&self.capabilities, anc_from_byte(device.anc_mode));
+                        let level = clamp_level(device.anc_level, self.capabilities.anc_level);
+                        let eq = supported_eq(&self.capabilities, device.eq_preset);
+                        let game = device.game_mode && self.capabilities.game_mode;
                         self.anc = Some(mode);
                         self.level_byte = level;
                         self.eq = eq;
                         self.game = Some(game);
-                        self.send(Command::SetAnc { mode, level });
-                        self.send(Command::SetEq(eq));
-                        self.send(Command::SetGameMode(game));
+                        if !self.capabilities.modes().is_empty() {
+                            self.send(DriverRequest::SetAnc {
+                                mode,
+                                level: Some(level),
+                            });
+                        }
+                        if !self.capabilities.presets().is_empty() {
+                            self.send(DriverRequest::SetEq(eq));
+                        }
+                        if self.capabilities.game_mode {
+                            self.send(DriverRequest::SetGameMode(game));
+                        }
                         self.settings_restored = true;
                         ctx.request_repaint();
                     }
                 }
-                DeviceEvent::Case(state) => {
+                DeviceEvent::Case { level, charging } => {
+                    if !self.restores_settings && level.is_some() {
+                        let caps = self.capabilities.battery.get_or_insert_default();
+                        caps.case = true;
+                        caps.case_charging |= charging.is_some();
+                    }
                     let now = Instant::now();
-                    self.battery.case = Some(state.case);
-                    self.battery.case_charging = state.case_charging;
-                    self.animate_bar(2, lit_for(Some(state.case)));
+                    self.battery.case = level;
+                    if let Some(charging) = charging {
+                        self.battery.case_charging = charging;
+                    }
+                    self.animate_bar(2, lit_for(level));
                     self.battery_updated = Some(now);
                 }
                 DeviceEvent::Anc(mode) => {
                     self.anc = Some(mode);
                     self.sync_until = None;
-                    if self.settings_restored {
+                    if mode.is_ui_mode() && (self.settings_restored || !self.restores_settings) {
                         self.remember_anc(mode);
                     }
                 }
@@ -468,16 +753,16 @@ impl BaseusApp {
                         self.remember_game(on);
                     }
                 }
-                DeviceEvent::Eq(preset) => {
+                DeviceEvent::Eq(id) => {
                     let now = Instant::now();
                     if self.eq_guard.is_some_and(|(_, until)| now >= until) {
                         self.eq_guard = None;
                     }
-                    if eq_event_allowed(preset, self.eq_guard, now) {
-                        self.eq = preset;
+                    if eq_event_allowed(id, self.eq_guard, now) {
+                        self.eq = id;
                         self.sync_until = None;
                         if self.settings_restored {
-                            self.remember_eq(preset);
+                            self.remember_eq(id);
                         }
                     }
                 }
@@ -501,6 +786,48 @@ impl BaseusApp {
         });
     }
 
+    fn control_unavailable(&mut self, status: Conn) {
+        let was_online = std::mem::replace(&mut self.control_online, false);
+        if let Some((info, _)) = self.windows_audio.clone() {
+            if was_online || self.conn != Conn::Connected {
+                let family = baseus_transport::AudioFamily::classify(&info);
+                self.show_audio(info, family);
+            }
+        } else {
+            self.conn = status;
+            self.reset_device_state();
+        }
+    }
+
+    fn show_audio(
+        &mut self,
+        info: headphone_driver_api::DeviceInfo,
+        _family: baseus_transport::AudioFamily,
+    ) {
+        let key = info.key();
+        if self.conn == Conn::Connected
+            && self.driver_id.is_empty()
+            && self.device_key.as_ref() == Some(&key)
+        {
+            return;
+        }
+        self.reset_device_state();
+        #[cfg(any(feature = "device-images", feature = "pop-island"))]
+        {
+            self.audio_family = _family;
+            self.device_address = info.address;
+        }
+        self.conn = Conn::Connected;
+        self.driver_id.clear();
+        self.device_key = Some(key);
+        self.model = info
+            .name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Audífonos Bluetooth".to_owned());
+        self.capabilities = Capabilities::default();
+        self.restores_settings = false;
+    }
+
     /// Nothing about the device is known once the link is gone.
     fn reset_device_state(&mut self) {
         self.battery = Battery::default();
@@ -513,8 +840,14 @@ impl BaseusApp {
         self.battery_anim = [None; 3];
         self.last_battery_text.clear();
         self.last_battery_second = u64::MAX;
-        self.notification_pending = false;
-        self.toast_conexion_mostrado = false;
+        #[cfg(any(feature = "device-images", feature = "pop-island"))]
+        {
+            self.audio_family = baseus_transport::AudioFamily::Standard;
+        }
+        #[cfg(feature = "device-images")]
+        {
+            self.device_image = Default::default();
+        }
         self.settings_restored = false;
         self.sync_until = None;
     }
@@ -554,7 +887,7 @@ impl BaseusApp {
         widgets::caps(
             ui,
             egui::pos2(bar.left() + 28.0, bar.center().y),
-            "Audífonos Baseus",
+            "Audífonos",
             11.0,
             theme::pal().text,
             Align2::LEFT_CENTER,
@@ -569,7 +902,11 @@ impl BaseusApp {
             Vec2::new(36.0, bar.height() - 4.0),
         );
 
-        let drag = ui.interact(bar, Id::unique("title-drag"), egui::Sense::click_and_drag());
+        let drag = ui.interact(
+            Rect::from_min_max(bar.min, egui::pos2(minimize.left(), bar.bottom())),
+            Id::unique("title-drag"),
+            egui::Sense::click_and_drag(),
+        );
         let minimize_response =
             ui.interact(minimize, Id::unique("title-min"), egui::Sense::click());
         let close_response = ui.interact(close, Id::unique("title-close"), egui::Sense::click());
@@ -629,7 +966,7 @@ impl BaseusApp {
             Vec2::new(full.width(), theme::metrics().title_bar),
         );
         let painter = ui.painter().clone();
-        let title = "Audífonos Baseus";
+        let title = "Audífonos";
         painter.text(
             bar.center(),
             Align2::CENTER_CENTER,
@@ -655,7 +992,7 @@ impl BaseusApp {
         let close_rect = Rect::from_center_size(centers[0], Vec2::splat(22.0));
         let min_rect = Rect::from_center_size(centers[1], Vec2::splat(22.0));
         let drag = ui.interact(
-            bar,
+            Rect::from_min_max(egui::pos2(group.right(), bar.top()), bar.max),
             Id::unique("sonoma-title-drag"),
             egui::Sense::click_and_drag(),
         );
@@ -714,13 +1051,14 @@ impl BaseusApp {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), egui::Sense::hover());
             let painter = ui.painter();
-            painter.text(
-                egui::pos2(rect.left(), rect.top()),
-                Align2::LEFT_TOP,
-                "Bass BP1 Pro ANC",
+            let inset = self.header_icon(ui, rect.right_center());
+            let name = egui::WidgetText::from(self.model.as_str()).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                rect.width() - inset,
                 theme::ui(18.0),
-                theme::pal().text,
             );
+            painter.galley(rect.left_top(), name, theme::pal().text);
             let chip = Rect::from_min_size(
                 egui::pos2(rect.left(), rect.top() + 23.0),
                 Vec2::new(108.0, 17.0),
@@ -732,18 +1070,23 @@ impl BaseusApp {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), egui::Sense::hover());
         let painter = ui.painter();
+        let inset = self.header_icon(ui, rect.right_center() - Vec2::new(112.0, 0.0));
         painter.text(
             rect.left_top(),
             Align2::LEFT_TOP,
-            "Audífonos Baseus",
+            "Audífonos",
             theme::ui(17.0),
             theme::pal().text,
         );
-        painter.text(
-            egui::pos2(rect.left(), rect.top() + 20.0),
-            Align2::LEFT_TOP,
-            "BASS BP1 PRO ANC",
+        let name = egui::WidgetText::from(self.model.to_uppercase()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            rect.width() - 112.0 - inset,
             theme::body(11.0),
+        );
+        painter.galley(
+            rect.left_top() + Vec2::new(0.0, 20.0),
+            name,
             theme::pal().muted,
         );
         let chip = Rect::from_min_size(
@@ -751,6 +1094,40 @@ impl BaseusApp {
             Vec2::new(104.0, 22.0),
         );
         self.status_chip(ui, chip);
+    }
+
+    fn header_icon(&mut self, ui: &Ui, right: Pos2) -> f32 {
+        #[cfg(feature = "device-images")]
+        if self.conn == Conn::Connected {
+            let profile = self.device_profile();
+            let id = self.device_image.texture(ui.ctx(), profile, &self.model);
+            let rect = Rect::from_center_size(right - Vec2::new(13.0, 0.0), Vec2::splat(26.0));
+            ui.painter().image(
+                id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                theme::pal().text,
+            );
+            return 32.0;
+        }
+        let _ = (ui, right);
+        0.0
+    }
+
+    #[cfg(any(feature = "device-images", feature = "pop-island"))]
+    fn device_profile(&self) -> crate::device_profile::DeviceProfile {
+        let headphones = self
+            .windows_audio
+            .as_ref()
+            .is_some_and(|(info, headphones)| {
+                *headphones && info.address.is_some() && info.address == self.device_address
+            });
+        crate::device_profile::DeviceProfile::from_connection(
+            self.audio_family,
+            &self.driver_id,
+            &self.model,
+            headphones,
+        )
     }
 
     fn status_chip(&self, ui: &Ui, rect: Rect) {
@@ -894,6 +1271,66 @@ impl BaseusApp {
         });
     }
 
+    fn battery_row(&self, ui: &mut Ui) {
+        let battery = self.capabilities.battery.unwrap_or_default();
+        if battery.global && !(battery.left || battery.right || battery.case) {
+            widgets::battery_tile(
+                ui,
+                ui.available_width(),
+                "Nivel",
+                self.battery.global,
+                false,
+                true,
+                lit_for(self.battery.global),
+            );
+            return;
+        }
+        let show_left = battery.left;
+        let show_right = battery.right;
+        let show_case = battery.case;
+        let count = usize::from(show_left) + usize::from(show_right) + usize::from(show_case);
+        if count == 0 {
+            return;
+        }
+        let width = (ui.available_width() - 8.0 * (count as f32 - 1.0)) / count as f32;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if show_left {
+                widgets::battery_tile(
+                    ui,
+                    width,
+                    "Izquierdo",
+                    self.battery.left,
+                    false,
+                    true,
+                    self.battery_lit[0],
+                );
+            }
+            if show_right {
+                widgets::battery_tile(
+                    ui,
+                    width,
+                    "Derecho",
+                    self.battery.right,
+                    false,
+                    true,
+                    self.battery_lit[1],
+                );
+            }
+            if show_case {
+                widgets::battery_tile(
+                    ui,
+                    width,
+                    "Estuche",
+                    self.battery.case,
+                    self.battery.case_charging,
+                    false,
+                    self.battery_lit[2],
+                );
+            }
+        });
+    }
+
     fn battery_card(&mut self, ui: &mut Ui) {
         let updated = self.battery_updated;
         let meta = updated.map(|updated| {
@@ -909,37 +1346,7 @@ impl BaseusApp {
             self.last_battery_text.clone()
         });
         if theme::is_sonoma() {
-            let width = (ui.available_width() - 16.0) / 3.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                widgets::battery_tile(
-                    ui,
-                    width,
-                    "Izquierdo",
-                    self.battery.left,
-                    false,
-                    true,
-                    self.battery_lit[0],
-                );
-                widgets::battery_tile(
-                    ui,
-                    width,
-                    "Derecho",
-                    self.battery.right,
-                    false,
-                    true,
-                    self.battery_lit[1],
-                );
-                widgets::battery_tile(
-                    ui,
-                    width,
-                    "Estuche",
-                    self.battery.case,
-                    self.battery.case_charging,
-                    false,
-                    self.battery_lit[2],
-                );
-            });
+            self.battery_row(ui);
             let (row, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), egui::Sense::hover());
             if let Some(meta) = meta {
@@ -956,37 +1363,7 @@ impl BaseusApp {
         widgets::card(ui, |ui| {
             widgets::section(ui, "Batería", meta.as_deref());
             ui.add_space(3.0);
-            let width = (ui.available_width() - 16.0) / 3.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                widgets::battery_tile(
-                    ui,
-                    width,
-                    "Izquierdo",
-                    self.battery.left,
-                    false,
-                    true,
-                    self.battery_lit[0],
-                );
-                widgets::battery_tile(
-                    ui,
-                    width,
-                    "Derecho",
-                    self.battery.right,
-                    false,
-                    true,
-                    self.battery_lit[1],
-                );
-                widgets::battery_tile(
-                    ui,
-                    width,
-                    "Estuche",
-                    self.battery.case,
-                    self.battery.case_charging,
-                    false,
-                    self.battery_lit[2],
-                );
-            });
+            self.battery_row(ui);
         });
     }
 
@@ -995,6 +1372,11 @@ impl BaseusApp {
             self.anc_card_sonoma(ui);
             return;
         }
+        let modes = ui_anc_modes(&self.capabilities);
+        if modes.is_empty() {
+            return;
+        }
+        let range = self.capabilities.anc_level;
         widgets::card(ui, |ui| {
             // No invented state: until the device answers, the card says so and
             // no mode button is lit.
@@ -1009,69 +1391,71 @@ impl BaseusApp {
             );
             ui.add_space(3.0);
             let gap = 8.0;
-            let width = (ui.available_width() - gap * 2.0) / 3.0;
+            let width =
+                (ui.available_width() - gap * (modes.len() as f32 - 1.0)) / modes.len() as f32;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for mode in [AncMode::Off, AncMode::Anc, AncMode::Transparency] {
+                for mode in modes.iter().copied() {
                     let selected = self.anc == Some(mode);
-                    let (icon, label) = match mode {
-                        AncMode::Off => (icons::SPEAKER_SLASH, mode.label()),
-                        AncMode::Anc => (icons::HEADPHONES, mode.label()),
-                        AncMode::Transparency => (icons::ARROWS_LEFT_RIGHT, mode.label()),
-                    };
-                    if anc_button(ui, width, icon, label, selected) {
-                        self.anc = Some(mode);
-                        self.remember_anc(mode);
-                        self.push_anc();
+                    if anc_button(ui, width, anc_icon(mode), mode.label(), selected) {
+                        self.select_anc(mode);
                         ui.ctx().request_repaint();
                     }
                 }
             });
-            ui.add_space(3.0);
-            // The row is always present so the card never changes height; it
-            // only lights up for noise cancellation.
-            let enabled = self.anc == Some(AncMode::Anc);
-            let dimmed = theme::pal().muted.gamma_multiply(0.7);
-            ui.horizontal(|ui| {
-                let (label_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(82.0, 24.0), egui::Sense::hover());
-                widgets::caps(
-                    ui,
-                    label_rect.left_center(),
-                    "Intensidad",
-                    11.0,
-                    if enabled { theme::pal().muted } else { dimmed },
-                    Align2::LEFT_CENTER,
-                );
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let value_width = 34.0;
-                let slider_width = (ui.available_width() - value_width - 6.0).max(90.0);
-                let mut percent = percent_from_byte(self.level_byte);
-                let response = ui
-                    .allocate_ui_with_layout(
-                        Vec2::new(slider_width, 24.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_width(slider_width);
-                            widgets::level_slider(ui, &mut percent, enabled)
-                        },
-                    )
-                    .inner;
-                if response.changed() {
-                    self.level_byte = byte_from_percent(percent);
-                    self.pending_level = Some(Instant::now());
-                }
-                let shown = percent_from_byte(self.level_byte);
-                ui.label(
-                    RichText::new(format!("{shown}%"))
-                        .font(theme::mono(12.0))
-                        .color(if enabled { theme::pal().accent } else { dimmed }),
-                );
-            });
+            if let Some(range) = range {
+                ui.add_space(3.0);
+                // The row is always present so the card never changes height; it
+                // only lights up for noise cancellation.
+                let enabled = self.anc == Some(AncMode::NoiseCancelling);
+                let dimmed = theme::pal().muted.gamma_multiply(0.7);
+                ui.horizontal(|ui| {
+                    let (label_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(82.0, 24.0), egui::Sense::hover());
+                    widgets::caps(
+                        ui,
+                        label_rect.left_center(),
+                        "Intensidad",
+                        11.0,
+                        if enabled { theme::pal().muted } else { dimmed },
+                        Align2::LEFT_CENTER,
+                    );
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let value_width = 34.0;
+                    let slider_width = (ui.available_width() - value_width - 6.0).max(90.0);
+                    let mut percent = percent_from_byte(self.level_byte, range);
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(slider_width, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(slider_width);
+                                widgets::level_slider(ui, &mut percent, enabled)
+                            },
+                        )
+                        .inner;
+                    if response.changed() {
+                        self.level_byte = byte_from_percent(percent, range);
+                        self.pending_level = Some(Instant::now());
+                    }
+                    let shown = percent_from_byte(self.level_byte, range);
+                    ui.label(
+                        RichText::new(format!("{shown}%"))
+                            .font(theme::mono(12.0))
+                            .color(if enabled { theme::pal().accent } else { dimmed }),
+                    );
+                });
+            }
         });
     }
 
     fn anc_card_sonoma(&mut self, ui: &mut Ui) {
+        let modes = ui_anc_modes(&self.capabilities);
+        if modes.is_empty() {
+            return;
+        }
+        let labels: Vec<&str> = modes.iter().map(|mode| mode.label()).collect();
+        let range = self.capabilities.anc_level;
         widgets::card(ui, |ui| {
             let (head, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), egui::Sense::hover());
@@ -1083,7 +1467,7 @@ impl BaseusApp {
                 theme::pal().muted,
                 Align2::LEFT_CENTER,
             );
-            if self.anc == Some(AncMode::Anc) {
+            if self.anc == Some(AncMode::NoiseCancelling) {
                 ui.painter().text(
                     head.right_center(),
                     Align2::RIGHT_CENTER,
@@ -1093,79 +1477,84 @@ impl BaseusApp {
                 );
             }
             ui.add_space(6.0);
-            let selected = self.anc.map(|mode| match mode {
-                AncMode::Off => 0,
-                AncMode::Anc => 1,
-                AncMode::Transparency => 2,
-            });
+            let selected = self
+                .anc
+                .and_then(|mode| modes.iter().position(|candidate| *candidate == mode));
             let chosen = widgets::segmented(
                 ui,
                 Id::unique("anc-sonoma"),
-                &["Apagado", "Cancelación", "Transparencia"],
+                &labels,
                 selected,
                 self.anc_pill,
                 Vec2::new(ui.available_width(), 32.0),
             );
             if let Some(index) = chosen {
-                let mode = match index {
-                    0 => AncMode::Off,
-                    1 => AncMode::Anc,
-                    _ => AncMode::Transparency,
-                };
-                self.anc = Some(mode);
-                self.remember_anc(mode);
-                self.push_anc();
+                self.select_anc(modes[index]);
                 ui.ctx().request_repaint();
             }
 
-            ui.add_space(8.0);
-            let enabled = self.anc == Some(AncMode::Anc);
-            let dimmed = theme::pal().muted.gamma_multiply(0.7);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (label, _) =
-                    ui.allocate_exact_size(Vec2::new(66.0, 28.0), egui::Sense::hover());
-                ui.painter().text(
-                    label.left_center(),
-                    Align2::LEFT_CENTER,
-                    "Intensidad",
-                    theme::ui(12.0),
-                    if enabled { theme::pal().muted } else { dimmed },
-                );
-                let value_width = 36.0;
-                let slider_width = (ui.available_width() - value_width - 4.0).max(90.0);
-                let mut percent = percent_from_byte(self.level_byte);
-                let response = ui
-                    .allocate_ui_with_layout(
-                        Vec2::new(slider_width, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_width(slider_width);
-                            widgets::level_slider(ui, &mut percent, enabled)
-                        },
-                    )
-                    .inner;
-                if response.changed() {
-                    self.level_byte = byte_from_percent(percent);
-                    self.pending_level = Some(Instant::now());
-                }
-                let shown = percent_from_byte(self.level_byte);
-                ui.painter().text(
-                    egui::pos2(ui.max_rect().right(), label.center().y),
-                    Align2::RIGHT_CENTER,
-                    format!("{shown}%"),
-                    theme::ui(12.0),
-                    if enabled { theme::pal().text } else { dimmed },
-                );
-            });
+            if let Some(range) = range {
+                ui.add_space(8.0);
+                let enabled = self.anc == Some(AncMode::NoiseCancelling);
+                let dimmed = theme::pal().muted.gamma_multiply(0.7);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (label, _) =
+                        ui.allocate_exact_size(Vec2::new(66.0, 28.0), egui::Sense::hover());
+                    ui.painter().text(
+                        label.left_center(),
+                        Align2::LEFT_CENTER,
+                        "Intensidad",
+                        theme::ui(12.0),
+                        if enabled { theme::pal().muted } else { dimmed },
+                    );
+                    let value_width = 36.0;
+                    let slider_width = (ui.available_width() - value_width - 4.0).max(90.0);
+                    let mut percent = percent_from_byte(self.level_byte, range);
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(slider_width, 28.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(slider_width);
+                                widgets::level_slider(ui, &mut percent, enabled)
+                            },
+                        )
+                        .inner;
+                    if response.changed() {
+                        self.level_byte = byte_from_percent(percent, range);
+                        self.pending_level = Some(Instant::now());
+                    }
+                    let shown = percent_from_byte(self.level_byte, range);
+                    ui.painter().text(
+                        egui::pos2(ui.max_rect().right(), label.center().y),
+                        Align2::RIGHT_CENTER,
+                        format!("{shown}%"),
+                        theme::ui(12.0),
+                        if enabled { theme::pal().text } else { dimmed },
+                    );
+                });
+            }
         });
     }
 
     fn eq_card(&mut self, ui: &mut Ui) {
         let sonoma = theme::is_sonoma();
+        let presets = self.capabilities.presets().to_vec();
+        if presets.is_empty() {
+            return;
+        }
+        let selected_name = presets
+            .iter()
+            .find(|preset| preset.id == self.eq)
+            .map(|preset| preset.name.to_owned());
+        let rows = presets.len().div_ceil(2);
+        if self.eq_shift.len() < rows {
+            self.eq_shift.resize(rows, 0.5);
+        }
         widgets::card(ui, |ui| {
             if sonoma {
-                widgets::section(ui, "Perfil de sonido (EQ)", Some(self.eq.label()));
+                widgets::section(ui, "Perfil de sonido (EQ)", selected_name.as_deref());
             } else {
                 widgets::section(ui, "Ecualizador", None);
             }
@@ -1174,32 +1563,44 @@ impl BaseusApp {
             let base = ui.available_width() - gap;
             let narrow = base / 2.12;
             let wide = base - narrow;
-            for row in 0..2 {
+            for row in 0..rows {
                 if row > 0 {
                     ui.add_space(if sonoma { 4.0 } else { 3.0 });
                 }
-                let shift = if sonoma { 0.5 } else { self.eq_shift[row] };
+                let shift = if sonoma {
+                    0.5
+                } else {
+                    self.eq_shift.get(row).copied().unwrap_or(0.5)
+                };
                 let left_width = narrow + (wide - narrow) * (1.0 - shift);
                 let right_width = base - left_width;
+                let start = row * 2;
+                let pair = &presets[start..(start + 2).min(presets.len())];
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (slot, preset) in EqPreset::ALL[row * 2..row * 2 + 2].iter().enumerate() {
-                        let width = if slot == 0 { left_width } else { right_width };
-                        let selected = self.eq == *preset;
+                    for (slot, preset) in pair.iter().enumerate() {
+                        let width = if pair.len() == 1 {
+                            base
+                        } else if slot == 0 {
+                            left_width
+                        } else {
+                            right_width
+                        };
+                        let selected = self.eq == preset.id;
                         if widgets::eq_choice(
                             ui,
-                            preset.label(),
-                            eq_hint(*preset),
-                            eq_icon(*preset),
-                            &eq_curve(*preset),
+                            preset.name,
+                            preset.hint,
+                            eq_icon(preset.icon),
+                            &preset.curve,
                             selected,
                             Vec2::new(width, if sonoma { 37.0 } else { 39.0 }),
                         ) {
-                            self.eq = *preset;
-                            self.remember_eq(*preset);
+                            self.eq = preset.id;
+                            self.remember_eq(preset.id);
                             self.eq_guard =
-                                Some((*preset, Instant::now() + Duration::from_secs(1)));
-                            self.send(Command::SetEq(*preset));
+                                Some((preset.id, Instant::now() + Duration::from_secs(1)));
+                            self.send(DriverRequest::SetEq(preset.id));
                             self.mark_sync();
                             ui.ctx().request_repaint();
                         }
@@ -1214,162 +1615,186 @@ impl BaseusApp {
             self.actions_card_sonoma(ui);
             return;
         }
+        let game_mode = self.capabilities.game_mode;
+        let find_buds = self.capabilities.find_buds;
+        if !game_mode && !find_buds {
+            return;
+        }
         widgets::card(ui, |ui| {
-            let game_hint = if self.game.is_some() {
-                Some("Menos latencia")
-            } else {
-                Some("Sin datos aún")
-            };
-            if let Some(next) = widgets::toggle_row(
-                ui,
-                Id::unique("game"),
-                "Modo juego",
-                self.game.unwrap_or(false),
-                game_hint,
-            ) {
-                self.game = Some(next);
-                self.remember_game(next);
-                self.send(Command::SetGameMode(next));
-                ui.ctx().request_repaint();
-            }
-            ui.add_space(3.0);
-
-            let playing = self.find_until.is_some();
-            let label = if playing {
-                "Detener el tono"
-            } else {
-                "Encontrar mis audífonos"
-            };
-            let kind = if playing {
-                widgets::Kind::Tonal
-            } else {
-                widgets::Kind::Secondary
-            };
-            if widgets::wide_button(ui, label, Vec2::new(ui.available_width(), 36.0), kind) {
-                if playing {
-                    self.stop_find();
+            if game_mode {
+                let game_hint = if self.game.is_some() {
+                    Some("Menos latencia")
                 } else {
-                    self.find_confirm = true;
+                    Some("Sin datos aún")
+                };
+                if let Some(next) = widgets::toggle_row(
+                    ui,
+                    Id::unique("game"),
+                    "Modo juego",
+                    self.game.unwrap_or(false),
+                    game_hint,
+                ) {
+                    self.game = Some(next);
+                    self.remember_game(next);
+                    self.send(DriverRequest::SetGameMode(next));
+                    ui.ctx().request_repaint();
+                }
+                if find_buds {
+                    ui.add_space(3.0);
+                }
+            }
+
+            if find_buds {
+                let playing = self.find_until.is_some();
+                let label = if playing {
+                    "Detener el tono"
+                } else {
+                    "Encontrar mis audífonos"
+                };
+                let kind = if playing {
+                    widgets::Kind::Tonal
+                } else {
+                    widgets::Kind::Secondary
+                };
+                if widgets::wide_button(ui, label, Vec2::new(ui.available_width(), 36.0), kind) {
+                    if playing {
+                        self.stop_find();
+                    } else {
+                        self.find_confirm = true;
+                    }
                 }
             }
         });
     }
 
     fn actions_card_sonoma(&mut self, ui: &mut Ui) {
+        let game_mode = self.capabilities.game_mode;
+        let find_buds = self.capabilities.find_buds;
+        if !game_mode && !find_buds {
+            return;
+        }
         widgets::card(ui, |ui| {
-            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 47.0));
-            let response = ui.interact(row, Id::unique("game-sonoma"), egui::Sense::click());
-            let on = self.game.unwrap_or(false);
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Modo juego")
-            });
-            let painter = ui.painter();
-            let box_rect = Rect::from_center_size(
-                egui::pos2(row.left() + 18.0, row.center().y),
-                Vec2::splat(32.0),
-            );
-            painter.rect_filled(
-                box_rect,
-                CornerRadius::same(9),
-                if on {
-                    theme::pal().accent.gamma_multiply(0.18)
-                } else {
-                    theme::pal().track
-                },
-            );
-            painter.text(
-                box_rect.center(),
-                Align2::CENTER_CENTER,
-                icons::GAME_CONTROLLER,
-                theme::icon(17.0),
-                if on {
-                    theme::pal().accent
-                } else {
-                    theme::pal().muted
-                },
-            );
-            painter.text(
-                egui::pos2(row.left() + 41.0, row.center().y - 7.0),
-                Align2::LEFT_BOTTOM,
-                "Modo juego",
-                theme::ui(13.0),
-                theme::pal().text,
-            );
-            painter.text(
-                egui::pos2(row.left() + 41.0, row.center().y + 6.0),
-                Align2::LEFT_TOP,
-                if self.game.is_some() {
-                    "Menos latencia"
-                } else {
-                    "Sin datos aún"
-                },
-                theme::ui(11.5),
-                theme::pal().muted,
-            );
-            let switch = Rect::from_min_size(
-                egui::pos2(row.right() - 44.0, row.center().y - 13.0),
-                Vec2::new(44.0, 26.0),
-            );
-            painter.rect_filled(
-                switch,
-                CornerRadius::same(13),
-                if on {
-                    theme::pal().accent
-                } else {
-                    theme::pal().track
-                },
-            );
-            painter.rect_stroke(
-                switch,
-                CornerRadius::same(13),
-                Stroke::new(1.0, Color32::from_white_alpha(18)),
-                egui::StrokeKind::Inside,
-            );
-            let thumb = egui::pos2(
-                if on {
-                    switch.right() - 14.0
-                } else {
-                    switch.left() + 14.0
-                },
-                switch.center().y,
-            );
-            painter.circle_filled(
-                thumb + Vec2::new(0.0, 0.5),
-                11.0,
-                Color32::from_black_alpha(50),
-            );
-            painter.circle_filled(thumb, 10.0, Color32::WHITE);
-            widgets::focus_ring(ui, &response, row, 12);
-            let activated = response.clicked()
-                || (response.has_focus()
-                    && ui.input(|input| {
-                        input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
-                    }));
-            if activated {
-                self.game = Some(!on);
-                self.remember_game(!on);
-                self.send(Command::SetGameMode(!on));
-                ui.ctx().request_repaint();
+            if game_mode {
+                let row =
+                    Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 47.0));
+                let response = ui.interact(row, Id::unique("game-sonoma"), egui::Sense::click());
+                let on = self.game.unwrap_or(false);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Modo juego")
+                });
+                let painter = ui.painter();
+                let box_rect = Rect::from_center_size(
+                    egui::pos2(row.left() + 18.0, row.center().y),
+                    Vec2::splat(32.0),
+                );
+                painter.rect_filled(
+                    box_rect,
+                    CornerRadius::same(9),
+                    if on {
+                        theme::pal().accent.gamma_multiply(0.18)
+                    } else {
+                        theme::pal().track
+                    },
+                );
+                painter.text(
+                    box_rect.center(),
+                    Align2::CENTER_CENTER,
+                    icons::GAME_CONTROLLER,
+                    theme::icon(17.0),
+                    if on {
+                        theme::pal().accent
+                    } else {
+                        theme::pal().muted
+                    },
+                );
+                painter.text(
+                    egui::pos2(row.left() + 41.0, row.center().y - 7.0),
+                    Align2::LEFT_BOTTOM,
+                    "Modo juego",
+                    theme::ui(13.0),
+                    theme::pal().text,
+                );
+                painter.text(
+                    egui::pos2(row.left() + 41.0, row.center().y + 6.0),
+                    Align2::LEFT_TOP,
+                    if self.game.is_some() {
+                        "Menos latencia"
+                    } else {
+                        "Sin datos aún"
+                    },
+                    theme::ui(11.5),
+                    theme::pal().muted,
+                );
+                let switch = Rect::from_min_size(
+                    egui::pos2(row.right() - 44.0, row.center().y - 13.0),
+                    Vec2::new(44.0, 26.0),
+                );
+                painter.rect_filled(
+                    switch,
+                    CornerRadius::same(13),
+                    if on {
+                        theme::pal().accent
+                    } else {
+                        theme::pal().track
+                    },
+                );
+                painter.rect_stroke(
+                    switch,
+                    CornerRadius::same(13),
+                    Stroke::new(1.0, Color32::from_white_alpha(18)),
+                    egui::StrokeKind::Inside,
+                );
+                let thumb = egui::pos2(
+                    if on {
+                        switch.right() - 14.0
+                    } else {
+                        switch.left() + 14.0
+                    },
+                    switch.center().y,
+                );
+                painter.circle_filled(
+                    thumb + Vec2::new(0.0, 0.5),
+                    11.0,
+                    Color32::from_black_alpha(50),
+                );
+                painter.circle_filled(thumb, 10.0, Color32::WHITE);
+                widgets::focus_ring(ui, &response, row, 12);
+                let activated = response.clicked()
+                    || (response.has_focus()
+                        && ui.input(|input| {
+                            input.key_pressed(egui::Key::Enter)
+                                || input.key_pressed(egui::Key::Space)
+                        }));
+                if activated {
+                    self.game = Some(!on);
+                    self.remember_game(!on);
+                    self.send(DriverRequest::SetGameMode(!on));
+                    ui.ctx().request_repaint();
+                }
+                ui.allocate_rect(row, egui::Sense::hover());
+                if find_buds {
+                    ui.add_space(4.0);
+                }
             }
-            ui.allocate_rect(row, egui::Sense::hover());
 
-            ui.add_space(4.0);
-            let playing = self.find_until.is_some();
-            let label = if playing {
-                "Detener el tono"
-            } else {
-                "Encontrar mis audífonos"
-            };
-            let kind = if playing {
-                widgets::Kind::Tonal
-            } else {
-                widgets::Kind::Secondary
-            };
-            if widgets::wide_button(ui, label, Vec2::new(ui.available_width(), 36.0), kind) {
-                if playing {
-                    self.stop_find();
+            if find_buds {
+                let playing = self.find_until.is_some();
+                let label = if playing {
+                    "Detener el tono"
                 } else {
-                    self.find_confirm = true;
+                    "Encontrar mis audífonos"
+                };
+                let kind = if playing {
+                    widgets::Kind::Tonal
+                } else {
+                    widgets::Kind::Secondary
+                };
+                if widgets::wide_button(ui, label, Vec2::new(ui.available_width(), 36.0), kind) {
+                    if playing {
+                        self.stop_find();
+                    } else {
+                        self.find_confirm = true;
+                    }
                 }
             }
         });
@@ -1569,6 +1994,13 @@ impl eframe::App for BaseusApp {
         if was_minimized && !minimized && !self.hidden.load(Ordering::Relaxed) {
             ctx.request_repaint();
         }
+        #[cfg(feature = "pop-island")]
+        {
+            let enabled = self.connection_alerts.load(Ordering::Relaxed);
+            if enabled != self.settings.connection_alerts {
+                self.set_connection_alerts(enabled);
+            }
+        }
         self.drain_events(ctx);
 
         let now = Instant::now();
@@ -1591,12 +2023,19 @@ impl eframe::App for BaseusApp {
         }
 
         // Equalizer cards swap width over ~150 ms.
-        for row in 0..2 {
-            let left = EqPreset::ALL[row * 2];
-            let right = EqPreset::ALL[row * 2 + 1];
+        let preset_pairs: Vec<(u8, Option<u8>)> = self
+            .capabilities
+            .presets()
+            .chunks(2)
+            .map(|pair| (pair[0].id, pair.get(1).map(|preset| preset.id)))
+            .collect();
+        if self.eq_shift.len() < preset_pairs.len() {
+            self.eq_shift.resize(preset_pairs.len(), 0.5);
+        }
+        for (row, (left, right)) in preset_pairs.into_iter().enumerate() {
             let target = if self.eq == left {
                 0.0
-            } else if self.eq == right {
+            } else if right == Some(self.eq) {
                 1.0
             } else {
                 0.5
@@ -1612,10 +2051,11 @@ impl eframe::App for BaseusApp {
         }
 
         // Sonoma's segmented pill slides in ~150 ms.
-        let pill_target = self.anc.map(|mode| match mode {
-            AncMode::Off => 0.0,
-            AncMode::Anc => 1.0,
-            AncMode::Transparency => 2.0,
+        let pill_target = self.anc.and_then(|mode| {
+            ui_anc_modes(&self.capabilities)
+                .iter()
+                .position(|candidate| *candidate == mode)
+                .map(|index| index as f32)
         });
         if let Some(target) = pill_target {
             let delta = target - self.anc_pill;
@@ -1683,24 +2123,17 @@ impl eframe::App for BaseusApp {
                 None => Duration::from_secs_f32(next_second),
             });
         }
-        self.drive_notification(ctx, now);
-        let notification_wake = self.notification_opened.map(|opened| {
-            Duration::from_secs(4)
-                .saturating_sub(now.saturating_duration_since(opened))
-                .max(Duration::from_millis(16))
-        });
+        #[cfg(feature = "pop-island")]
+        self.drive_island(ctx, now);
         if let Some(wake) = wake {
             if should_schedule_wake(self.hidden.load(Ordering::Relaxed), self.minimized) {
                 ctx.request_repaint_after(wake);
             }
         }
-        if let Some(wake) = notification_wake {
-            // The toast lives in its own viewport, so it must keep its timer
-            // even when the main window is hidden in the tray.
-            ctx.request_repaint_after(wake);
-        }
 
         self.handle_close(ctx);
+        self.worker
+            .set_background(self.hidden.load(Ordering::Relaxed) || self.minimized);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1732,15 +2165,38 @@ impl eframe::App for BaseusApp {
                 self.header(ui);
                 ui.add_space(if sonoma { 4.0 } else { 2.0 });
                 if self.conn == Conn::Connected {
-                    self.battery_card(ui);
-                    ui.add_space(gap);
-                    self.anc_card(ui);
-                    ui.add_space(gap);
-                    self.eq_card(ui);
-                    ui.add_space(gap);
-                    self.actions_card(ui);
-                    ui.add_space(gap);
-                    self.settings_card(ui);
+                    let mut painted = false;
+                    if self.capabilities.battery.is_some() {
+                        self.battery_card(ui);
+                        painted = true;
+                    }
+                    if !ui_anc_modes(&self.capabilities).is_empty() {
+                        if painted {
+                            ui.add_space(gap);
+                        }
+                        self.anc_card(ui);
+                        painted = true;
+                    }
+                    if !self.capabilities.presets().is_empty() {
+                        if painted {
+                            ui.add_space(gap);
+                        }
+                        self.eq_card(ui);
+                        painted = true;
+                    }
+                    if self.capabilities.game_mode || self.capabilities.find_buds {
+                        if painted {
+                            ui.add_space(gap);
+                        }
+                        self.actions_card(ui);
+                        painted = true;
+                    }
+                    if painted {
+                        ui.add_space(gap);
+                    }
+                    if !self.driver_id.is_empty() {
+                        self.settings_card(ui);
+                    }
                 } else {
                     self.status_screen(ui);
                 }
@@ -1769,6 +2225,7 @@ impl eframe::App for BaseusApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::hide_main_window();
         // Ask the worker to silence the tone and give it a moment to write the
         // off command before the process goes away.
         self.worker.request(Request::StopFind);
@@ -1779,41 +2236,21 @@ impl eframe::App for BaseusApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Both the main window and the toast paint their own background; the
-        // toast needs transparent corners, and Hi-Fi still fills its root.
+        // Sonoma and the connection island paint rounded corners over transparency.
         [0.0, 0.0, 0.0, 0.0]
     }
 }
 
-fn eq_hint(preset: EqPreset) -> &'static str {
-    match preset {
-        EqPreset::Balanced => "Para todo",
-        EqPreset::BassBoost => "Más graves",
-        EqPreset::Voice => "Voces claras",
-        EqPreset::Clear => "Más detalle",
+fn eq_icon(icon: EqIcon) -> &'static str {
+    match icon {
+        EqIcon::Bars => icons::EQUALIZER,
+        EqIcon::Wave => icons::WAVE_SINE,
+        EqIcon::Microphone => icons::MICROPHONE,
+        EqIcon::Sparkle => icons::SPARKLE,
     }
 }
 
-fn eq_icon(preset: EqPreset) -> &'static str {
-    match preset {
-        EqPreset::Balanced => icons::EQUALIZER,
-        EqPreset::BassBoost => icons::WAVE_SINE,
-        EqPreset::Voice => icons::MICROPHONE,
-        EqPreset::Clear => icons::SPARKLE,
-    }
-}
-
-/// Faint response curves, low frequencies on the left.
-fn eq_curve(preset: EqPreset) -> [f32; 8] {
-    match preset {
-        EqPreset::Balanced => [0.48, 0.5, 0.52, 0.5, 0.5, 0.52, 0.5, 0.48],
-        EqPreset::BassBoost => [0.92, 0.86, 0.62, 0.44, 0.38, 0.42, 0.5, 0.56],
-        EqPreset::Voice => [0.3, 0.34, 0.58, 0.84, 0.9, 0.68, 0.5, 0.42],
-        EqPreset::Clear => [0.42, 0.36, 0.4, 0.5, 0.62, 0.84, 0.94, 0.9],
-    }
-}
-
-fn lit_for(level: Option<BatteryLevel>) -> f32 {
+fn lit_for(level: Option<BatteryReading>) -> f32 {
     level
         .and_then(|level| level.percent())
         .map(|percent| f32::from(percent) / 10.0)
@@ -1881,28 +2318,100 @@ fn anc_button(ui: &mut Ui, width: f32, icon: &str, label: &str, selected: bool) 
     response.clicked() || keyboard
 }
 
-/// Rounded mapping from a 0..=100 slider value to the firmware's strength byte.
-/// The result is never `0xFF`: that byte means "no strength" to the firmware.
+/// The three modes the UI paints, in display order, limited to what the
+/// connected driver supports.
+fn ui_anc_modes(capabilities: &Capabilities) -> Vec<AncMode> {
+    AncMode::UI_MODES
+        .iter()
+        .copied()
+        .filter(|mode| capabilities.modes().contains(mode))
+        .collect()
+}
+
+fn anc_icon(mode: AncMode) -> &'static str {
+    match mode {
+        AncMode::Off => icons::SPEAKER_SLASH,
+        AncMode::NoiseCancelling => icons::HEADPHONES,
+        AncMode::Transparency => icons::ARROWS_LEFT_RIGHT,
+        AncMode::Adaptive | AncMode::Wind | AncMode::Custom(_) => icons::HEADPHONES,
+    }
+}
+
 /// Maps the persisted wire byte back to a mode, ignoring unknown values.
 fn anc_from_byte(byte: u8) -> AncMode {
     match byte {
-        1 => AncMode::Anc,
+        1 => AncMode::NoiseCancelling,
         2 => AncMode::Transparency,
         _ => AncMode::Off,
     }
 }
 
-fn byte_from_percent(percent: u8) -> u8 {
+/// Keeps persisted settings valid for the connected driver's capabilities.
+fn anc_to_byte(mode: AncMode) -> u8 {
+    match mode {
+        AncMode::Off => 0,
+        AncMode::NoiseCancelling => 1,
+        AncMode::Transparency => 2,
+        AncMode::Adaptive | AncMode::Wind | AncMode::Custom(_) => 0,
+    }
+}
+
+fn supported_anc(capabilities: &Capabilities, wanted: AncMode) -> AncMode {
+    if capabilities.modes().contains(&wanted) {
+        return wanted;
+    }
+    capabilities
+        .modes()
+        .first()
+        .copied()
+        .unwrap_or(AncMode::Off)
+}
+
+fn supported_eq(capabilities: &Capabilities, wanted: u8) -> u8 {
+    if capabilities
+        .presets()
+        .iter()
+        .any(|preset| preset.id == wanted)
+    {
+        return wanted;
+    }
+    capabilities
+        .presets()
+        .first()
+        .map(|preset| preset.id)
+        .unwrap_or(wanted)
+}
+
+fn clamp_level(level: u8, range: Option<AncLevelRange>) -> u8 {
+    match range {
+        Some(range) => level.clamp(range.min, range.max),
+        None => level,
+    }
+}
+
+fn anc_pill_index(capabilities: &Capabilities, mode: AncMode) -> f32 {
+    ui_anc_modes(capabilities)
+        .iter()
+        .position(|candidate| *candidate == mode)
+        .map_or(0.0, |index| index as f32)
+}
+
+/// Rounded mapping from a 0..=100 slider value to the firmware's strength byte.
+/// The result is never `0xFF`: that byte means "no strength" to the firmware.
+fn byte_from_percent(percent: u8, range: AncLevelRange) -> u8 {
     let percent = percent.min(100) as u32;
-    let span = (ANC_MAX_LEVEL - ANC_MIN_LEVEL) as u32;
-    (ANC_MIN_LEVEL as u32 + (percent * span + 50) / 100) as u8
+    let span = (range.max - range.min) as u32;
+    (range.min as u32 + (percent * span + 50) / 100) as u8
 }
 
 /// Rounded mapping from a firmware strength byte to a 0..=100 display value.
-fn percent_from_byte(byte: u8) -> u8 {
-    let byte = byte.clamp(ANC_MIN_LEVEL, ANC_MAX_LEVEL);
-    let span = (ANC_MAX_LEVEL - ANC_MIN_LEVEL) as u32;
-    (((byte - ANC_MIN_LEVEL) as u32 * 100 + span / 2) / span) as u8
+fn percent_from_byte(byte: u8, range: AncLevelRange) -> u8 {
+    let byte = byte.clamp(range.min, range.max);
+    let span = (range.max - range.min) as u32;
+    if span == 0 {
+        return 0;
+    }
+    (((byte - range.min) as u32 * 100 + span / 2) / span) as u8
 }
 
 /// What a battery reading should do to the "already warned" flag.
@@ -1930,129 +2439,6 @@ fn low_battery_action(percent: u8, already_warned: bool) -> LowBattery {
     LowBattery::Notify
 }
 
-fn notification_builder(ctx: &egui::Context) -> egui::ViewportBuilder {
-    let monitor = ctx
-        .input(|input| input.viewport().monitor_size)
-        .unwrap_or(Vec2::new(1920.0, 1080.0));
-    let position = Pos2::new(
-        (monitor.x - 300.0 - 16.0).max(0.0),
-        (monitor.y - 110.0 - 52.0).max(0.0),
-    );
-    egui::ViewportBuilder::default()
-        .with_title("AudifonosBaseus")
-        .with_inner_size([300.0, 110.0])
-        .with_position(position)
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_always_on_top()
-        .with_resizable(false)
-        .with_active(false)
-        .with_taskbar(false)
-}
-
-/// The little AirPods-style card: identity, link state and the three real
-/// battery readings that arrived on this connection.
-fn notification_ui(ui: &mut Ui, battery: Battery, dismissed: &Arc<AtomicBool>) {
-    let full = ui.max_rect();
-    let panel = full.shrink(0.5);
-    let painter = ui.painter();
-    painter.rect_filled(panel, CornerRadius::same(16), theme::pal().surface);
-    painter.rect_stroke(
-        panel,
-        CornerRadius::same(16),
-        Stroke::new(1.0, theme::pal().border),
-        egui::StrokeKind::Inside,
-    );
-
-    let response = ui.interact(full, Id::unique("connection-toast"), egui::Sense::click());
-    let close_requested = ui.input(|input| input.viewport().close_requested());
-    if response.clicked() || close_requested {
-        dismissed.store(true, Ordering::Relaxed);
-        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-    }
-
-    painter.text(
-        egui::pos2(full.left() + 33.0, full.top() + 31.0),
-        Align2::CENTER_CENTER,
-        icons::HEADPHONES,
-        theme::icon(30.0),
-        theme::pal().accent,
-    );
-    painter.text(
-        egui::pos2(full.left() + 60.0, full.top() + 24.0),
-        Align2::LEFT_CENTER,
-        "Bass BP1 Pro ANC",
-        theme::ui(13.5),
-        theme::pal().text,
-    );
-    let status = if theme::is_sonoma() {
-        theme::pal().green
-    } else {
-        theme::pal().accent
-    };
-    painter.circle_filled(
-        egui::pos2(full.left() + 62.0, full.top() + 44.0),
-        2.0,
-        status,
-    );
-    painter.text(
-        egui::pos2(full.left() + 69.0, full.top() + 44.0),
-        Align2::LEFT_CENTER,
-        "Conectado",
-        theme::ui(12.0),
-        status,
-    );
-    let divider_y = full.top() + 57.0;
-    painter.line_segment(
-        [
-            egui::pos2(full.left() + 14.0, divider_y),
-            egui::pos2(full.right() - 14.0, divider_y),
-        ],
-        Stroke::new(1.0, theme::pal().border),
-    );
-
-    let gap = 8.0;
-    let column = (full.width() - 28.0 - gap * 2.0) / 3.0;
-    let readings = [
-        ("Izquierdo", battery.left),
-        ("Derecho", battery.right),
-        ("Estuche", battery.case),
-    ];
-    for (index, (label, level)) in readings.into_iter().enumerate() {
-        let left = full.left() + 14.0 + index as f32 * (column + gap);
-        painter.text(
-            egui::pos2(left, full.top() + 62.0),
-            Align2::LEFT_TOP,
-            label,
-            theme::ui(12.0),
-            theme::pal().muted,
-        );
-        let percent = level.and_then(|level| level.percent());
-        let text = percent
-            .map(|value| format!("{value}%"))
-            .unwrap_or_else(|| "—".to_owned());
-        painter.text(
-            egui::pos2(left, full.top() + 76.0),
-            Align2::LEFT_TOP,
-            text,
-            theme::mono_medium(15.0),
-            percent
-                .map(theme::battery_color)
-                .unwrap_or(theme::pal().muted),
-        );
-        let track =
-            Rect::from_min_size(egui::pos2(left, full.top() + 97.0), Vec2::new(column, 3.0));
-        painter.rect_filled(track, CornerRadius::same(2), theme::pal().track);
-        if let Some(percent) = percent {
-            let filled = Rect::from_min_size(
-                track.min,
-                Vec2::new(column * f32::from(percent) / 100.0, track.height()),
-            );
-            painter.rect_filled(filled, CornerRadius::same(2), theme::battery_color(percent));
-        }
-    }
-}
-
 #[cfg(windows)]
 fn open_bluetooth_settings() {
     use windows::core::w;
@@ -2076,34 +2462,49 @@ fn open_bluetooth_settings() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baseus_protocol::ANC_DEFAULT_LEVEL;
+
+    const ANC_DEFAULT_LEVEL: u8 = 0x68;
+    const ANC_MIN_LEVEL: u8 = 0x10;
+    const ANC_MAX_LEVEL: u8 = 0xFE;
+
+    fn baseus_range() -> AncLevelRange {
+        AncLevelRange {
+            min: ANC_MIN_LEVEL,
+            max: ANC_MAX_LEVEL,
+            default: ANC_DEFAULT_LEVEL,
+        }
+    }
 
     #[test]
     fn default_level_survives_a_round_trip() {
-        assert_eq!(percent_from_byte(ANC_DEFAULT_LEVEL), 37);
-        assert_eq!(byte_from_percent(37), ANC_DEFAULT_LEVEL);
+        let range = baseus_range();
+        assert_eq!(percent_from_byte(ANC_DEFAULT_LEVEL, range), 37);
+        assert_eq!(byte_from_percent(37, range), ANC_DEFAULT_LEVEL);
     }
 
     #[test]
     fn level_minimum_round_trips() {
-        assert_eq!(percent_from_byte(ANC_MIN_LEVEL), 0);
-        assert_eq!(byte_from_percent(0), ANC_MIN_LEVEL);
+        let range = baseus_range();
+        assert_eq!(percent_from_byte(ANC_MIN_LEVEL, range), 0);
+        assert_eq!(byte_from_percent(0, range), ANC_MIN_LEVEL);
     }
 
     #[test]
     fn level_maximum_never_reaches_ff() {
-        assert_eq!(percent_from_byte(ANC_MAX_LEVEL), 100);
-        assert_eq!(byte_from_percent(100), ANC_MAX_LEVEL);
+        let range = baseus_range();
+        assert_eq!(percent_from_byte(ANC_MAX_LEVEL, range), 100);
+        assert_eq!(byte_from_percent(100, range), ANC_MAX_LEVEL);
         assert_ne!(ANC_MAX_LEVEL, 0xFF);
     }
 
     #[test]
     fn every_percentage_stays_below_ff() {
+        let range = baseus_range();
         for percent in 0..=100u8 {
-            assert_ne!(byte_from_percent(percent), 0xFF);
+            assert_ne!(byte_from_percent(percent, range), 0xFF);
         }
         // Out-of-range input is clamped, not wrapped.
-        assert_eq!(byte_from_percent(200), ANC_MAX_LEVEL);
+        assert_eq!(byte_from_percent(200, range), ANC_MAX_LEVEL);
     }
 
     #[test]
@@ -2127,16 +2528,16 @@ mod tests {
 
     #[test]
     fn gauges_only_fill_for_a_real_percentage() {
-        assert_eq!(lit_for(Some(BatteryLevel::Level(84))), 8.4);
-        assert_eq!(lit_for(Some(BatteryLevel::InCase)), 0.0);
-        assert_eq!(lit_for(Some(BatteryLevel::Unknown(0xE4))), 0.0);
+        assert_eq!(lit_for(Some(BatteryReading::Percent(84))), 8.4);
+        assert_eq!(lit_for(Some(BatteryReading::InCase)), 0.0);
+        assert_eq!(lit_for(Some(BatteryReading::Unknown(0xE4))), 0.0);
         assert_eq!(lit_for(None), 0.0);
     }
 
     #[test]
     fn optimistic_eq_wins_for_one_second() {
         let now = Instant::now();
-        let selected = EqPreset::BassBoost;
+        let selected = 1u8;
         let guard = Some((selected, now + Duration::from_secs(1)));
         assert!(eq_event_allowed(
             selected,
@@ -2144,16 +2545,32 @@ mod tests {
             now + Duration::from_millis(500)
         ));
         assert!(!eq_event_allowed(
-            EqPreset::Voice,
+            2,
             guard,
             now + Duration::from_millis(999)
         ));
-        assert!(eq_event_allowed(
-            EqPreset::Voice,
-            guard,
-            now + Duration::from_secs(1)
-        ));
-        assert!(eq_event_allowed(EqPreset::Voice, None, now));
+        assert!(eq_event_allowed(2, guard, now + Duration::from_secs(1)));
+        assert!(eq_event_allowed(2, None, now));
+    }
+
+    #[test]
+    fn anc_modes_only_include_supported_painted_modes() {
+        let mut capabilities = Capabilities::default();
+        assert!(ui_anc_modes(&capabilities).is_empty());
+        capabilities.anc_modes = Some(vec![
+            AncMode::Transparency,
+            AncMode::Adaptive,
+            AncMode::NoiseCancelling,
+        ]);
+        assert_eq!(
+            ui_anc_modes(&capabilities),
+            vec![AncMode::NoiseCancelling, AncMode::Transparency]
+        );
+        assert_eq!(
+            supported_anc(&capabilities, AncMode::Off),
+            AncMode::Transparency
+        );
+        assert_eq!(anc_pill_index(&capabilities, AncMode::Transparency), 1.0);
     }
 
     #[test]

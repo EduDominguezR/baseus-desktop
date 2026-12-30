@@ -7,4 +7,5 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+headphone-driver-api.workspace = true
 thiserror.workspace = true

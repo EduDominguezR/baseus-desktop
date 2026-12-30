@@ -1,3 +1,5 @@
 /target
 /dist/*.pdb
 /dist/*.map
+/dist/AudifonosBaseus.exe
+/dist/SHA256SUMS.txt

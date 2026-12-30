@@ -1,6 +1,8 @@
-# Baseus Earphones
+# Audífonos
 
-Desktop controller for **Baseus Bass BP1 Pro ANC** earphones. Pure Rust, single window, no browser, and no installer.
+Portable Windows controller for Bluetooth headphones. Windows handles standard
+audio; optional drivers add telemetry and controls for specific models. See the
+[model table and hardware checklist](#estado-por-modelo).
 
 ## Two Styles
 
@@ -8,15 +10,17 @@ The app includes two visual themes. You can toggle between them without restarti
 
 **Hi-Fi Studio** (default): charcoal, amber, and technical typography.
 
-![Hi-Fi Studio Style](docs/captura-hifi.png)
+![Hi-Fi Studio Style](docs/cierre-isla/hifi-driver-main.png)
 
 **Sonoma**: desktop dark mode, rounded cards, system blue, and green battery indicator.
 
-![Sonoma Style](docs/captura-sonoma.png)
+![Sonoma Style](docs/cierre-isla/sonoma-driver-main.png)
 
 *Screenshots captured using the simulated device.*
 
 ## Features
+
+The app only shows controls supported by the connected model. The full list below applies to Baseus.
 
 - View battery levels for the left earphone, right earphone, and charging case (including case charging status).
 - Toggle between Noise Cancellation, Off, and Transparency modes.
@@ -31,7 +35,7 @@ The app automatically searches for the earphones on startup. If none are found, 
 
 ## Usage
 
-1. Pair your earphones once via **Settings > Bluetooth**.
+1. For SoundPEATS, pair your earphones in **Settings > Bluetooth**. BLE models can be discovered without pairing for control; Windows audio may still require pairing.
 2. Run `AudifonosBaseus.exe`. No installation required.
 3. If you open a second instance, the existing window will be brought to the front.
 
@@ -43,9 +47,7 @@ When **Minimize to tray** is enabled, clicking the Close (X) button hides the wi
 
 This project was built from scratch and **has not been tested with physical earphones**. The interface was validated using a simulated device, and the BLE packets were cross-referenced with the original reference project. If a feature does not respond with your physical device, please open an issue with your exact earphone model and details on what you observe.
 
-- Compiled and tested on Windows 11 (25H2) using Rust 1.99 and the GNU toolchain.
-- Supports **BP1 Pro ANC only**. Other Baseus models use different command protocols.
-- Requires Bluetooth LE. If your system adapter does not support BLE, Windows will not detect the device.
+Bluetooth LE is required for Baseus and TOZO; SoundPEATS uses Bluetooth Classic RFCOMM.
 
 ## Battery Reading Troubleshooting
 
@@ -60,10 +62,10 @@ Because the executable is not digitally signed, Windows SmartScreen may show a w
 1. Click **More info**.
 2. Click **Run anyway**.
 ## Spanish
-## Audífonos Baseus
+## Audífonos para Windows
 
-Control de escritorio para los audífonos **Baseus Bass BP1 Pro ANC**. Rust puro,
-una sola ventana, sin navegador ni instalador.
+Control portátil para audífonos Bluetooth en Windows. Baseus está incluido por
+defecto; los demás perfiles se activan al compilar.
 
 ## Dos estilos
 
@@ -72,16 +74,18 @@ La app incluye dos aspectos y puedes cambiar entre ellos sin reiniciar, en
 
 **Hi-Fi Studio** (el predeterminado): carbón, ámbar y tipografía técnica.
 
-![Estilo Hi-Fi Studio](docs/captura-hifi.png)
+![Estilo Hi-Fi Studio](docs/cierre-isla/hifi-driver-main.png)
 
 **Sonoma**: modo oscuro de escritorio, tarjetas redondeadas, azul de sistema y
 batería en verde.
 
-![Estilo Sonoma](docs/captura-sonoma.png)
+![Estilo Sonoma](docs/cierre-isla/sonoma-driver-main.png)
 
 *Capturas tomadas con el dispositivo simulado.*
 
 ## Qué puedes hacer
+
+La interfaz muestra los controles que ofrece cada modelo. Esta lista completa corresponde a Baseus:
 
 - Ver la batería del audífono izquierdo, el derecho y el estuche, con el estado
   de carga del estuche.
@@ -94,34 +98,82 @@ batería en verde.
   batería baja del 15%.
 - Elegir el estilo Hi-Fi Studio o Sonoma.
 
-La app busca los audífonos al abrirse. Si no los encuentra, muestra un botón
-grande para buscar de nuevo y otro para abrir el Bluetooth de Windows.
+La app busca los audífonos al abrirse. Si no los encuentra, puedes buscar de
+nuevo o abrir el Bluetooth de Windows. En bandeja, los intentos automáticos
+cuando no hay audífonos empiezan con al menos 30 s de separación.
+
+La app muestra «Conectado» cuando Windows detecta un auricular Bluetooth
+clásico emparejado y conectado, aunque aún no haya canal de control.
+La búsqueda de ese canal continúa en segundo plano. Windows gestiona A2DP/HFP.
+Sin un canal de control, la app intenta una sola lectura del servicio de
+batería BLE (`0x180F`) en la misma dirección. Si responde, muestra el nivel
+global; en caso contrario, solo el nombre y «Conectado».
+
+Con `pop-island`, la app muestra un aviso al detectar una conexión de audio
+en Windows, también en la primera conexión y con la ventana en la bandeja.
+El aviso permanece visible dos segundos, más la entrada y la salida.
+Los dispositivos que ya estaban conectados al
+arrancar no generan aviso; tampoco los reintentos del canal de control.
+Se esperan hasta 1,5 s por la batería; si no llega,
+el aviso muestra el nombre y «Conectado», y se actualiza si llega más tarde.
+La desconexión lo cierra. **Mostrar aviso al conectar** viene activado por defecto.
+El ajuste se cambia en el menú del icono de la bandeja. Un clic en el aviso lo cierra.
+
+`device-images` viene activada por defecto. La cabecera del dispositivo y la
+isla muestran iconos planos de un solo color, teñidos con el tema. Los iconos
+representan perfiles, no son fotos ni prueban que un dispositivo sea original.
+La [hoja de iconos](docs/iconos-bp1.png) muestra las asignaciones. Sin un modelo
+reconocido se usan earbuds neutros; la diadema solo se usa si Windows devuelve la clase `Headphones`.
 
 ## Cómo se usa
 
-1. Empareja los audífonos una vez en Configuración > Bluetooth.
+1. Para SoundPEATS, empareja los audífonos en **Configuración > Bluetooth**. Baseus y TOZO pueden aparecer sin emparejar para el control BLE; el audio de Windows puede requerir emparejamiento.
 2. Abre `AudifonosBaseus.exe`. No hace falta instalarlo.
 3. Si abres una segunda copia, la ventana que ya existe se trae al frente.
 
 Los ajustes se guardan en `%APPDATA%\AudifonosBaseus\settings.json`. El arranque
 con Windows se guarda en el registro y se puede quitar desde la misma app o
-desde el Administrador de tareas.
+desde el Administrador de tareas. ANC, intensidad, ecualización y juego se guardan
+por dispositivo. Al migrar un archivo antiguo, sus valores quedan como ajustes
+iniciales de Baseus.
 
 Con **Minimizar a la bandeja** activado, la X oculta la ventana en vez de cerrar
 la app. Para salir del todo, haz clic derecho en el icono de la bandeja y elige
 **Salir**, o desactiva esa opción.
 
-## Estado y límites
+## Estado por modelo
 
-Este proyecto se escribió desde cero y **no se pudo probar con audífonos
-físicos**. La interfaz se verificó con un dispositivo simulado y las tramas
-están contrastadas con la tabla del proyecto original. Si algo no responde con
-tus audífonos, abre un issue con el modelo y lo que ves.
+| Modelo | Feature y transporte | Capacidades y estado |
+| --- | --- | --- |
+| Baseus Bass BP1 Pro ANC | `driver-baseus` (predeterminada), BLE GATT | Baterías, ANC e intensidad, EQ, juego y tono. Las pruebas validan las tramas originales byte por byte. |
+| TOZO NC20 Pro | `driver-tozo`, BLE GATT | Experimental. Baterías y envío de los tres modos ANC por el puente JuXin. La referencia no documenta lectura o confirmación de ANC; el modo mostrado queda sin confirmar. |
+| SoundPEATS T3 Pro | `driver-soundpeats`, RFCOMM SPP `0x1101` | Experimental. Baterías y tres modos ANC; la app lee el modo después de escribirlo. Requiere emparejamiento previo. |
+| Redmi, Xiaomi y POCO documentados | `driver-redmi`, audio de Windows y batería BLE estándar | Experimental, solo lectura. Reconoce 36 nombres exactos. Sin sesión RCSP autorizada, no abre el canal de control ni ofrece ANC o EQ. |
+| AirPods con audio conectado en Windows | `driver-airpods`, AAP por LibrePodsAAP o proximidad BLE | Experimental. AAP usa el driver de kernel ya instalado y solo habilita ANC tras recibir un modo. Sin AAP, muestra batería y tapa cuando el anuncio corresponde a la dirección conectada. El nombre y el anuncio no prueban la autenticidad. |
+| Réplicas con nombre AirPods | `driver-airpods`, proximidad o batería BLE estándar | Experimental. Conserva el nombre de Windows sin atribuirle origen Apple. No intenta AAP sobre UUID GATT desconocidos. |
+| GOBOULT Buds y QCY con GATT RCSP documentado | `driver-generic`, JieLi `AE00` o `A002` | Experimental, solo lectura. Exige nombre, servicio y respuesta RCSP antes de mostrar baterías. |
+| SoundPEATS Air3 Pro | `driver-generic`, Qualcomm GAIA sobre RFCOMM | Experimental. La respuesta de firmware confirma el modelo; la lectura de ANC habilita el selector. |
+| Sony WF-C700N (chip Airoha) | `driver-generic`, Fast Pair Message Stream por RFCOMM | Experimental, solo batería. El canal RACE es de firmware y no se usa. |
+| OnePlus Buds 4 | `driver-generic`, OPPO TL `079A` por RFCOMM | Experimental. Exige handshake e ID de producto `065414`; muestra batería y habilita ANC al leer el modo. |
+| HUAWEI FreeBuds 4i | `driver-generic`, Huawei MBB por RFCOMM | Experimental. Valida el CRC de baterías y de la lectura de ANC; confirma el modo con la lectura posterior. |
 
-- Compilado y probado en Windows 11 (25H2) con Rust 1.99 y el toolchain GNU.
-- Solo se contempla el BP1 Pro ANC. Otros modelos Baseus usan otros comandos.
-- Requiere Bluetooth LE. Si el adaptador no lo soporta, Windows no encontrará
-  el dispositivo.
+Pruebas pendientes con dispositivos físicos:
+
+- [ ] Baseus BP1 Pro ANC: conectar, cambiar ANC, intensidad, EQ y juego; confirmar las tres baterías y que el tono se detiene al cabo de 8 s. Reiniciar la app y comprobar que conserva ANC, EQ y juego.
+- [ ] TOZO: comprobar la detección BLE sin emparejar, los UUID del puente JuXin, las baterías y el efecto audible de los tres modos.
+- [ ] SoundPEATS: comprobar que solo se ofrece emparejado, que Windows abre SPP y que se leen las baterías y el modo después de cada cambio.
+- [ ] Audio estándar: conectar un auricular clásico ya emparejado; comprobar el nombre real, «Conectado» sin batería o el nivel global si responde `0x180F`, y la ausencia de ANC o EQ.
+- [ ] Redmi Buds 6 Play / 6 Lite / 6 Pro: comprobar conexión y batería estándar. Handshake RCSP, batería propietaria y ANC pendientes.
+- [ ] AirPods Pro 2: comprobar batería por proximidad BLE sin puente y que Windows asocia la dirección del anuncio al dispositivo emparejado. Con LibrePodsAAP instalado, comprobar el IOCTL real, la batería y la confirmación del modo ANC.
+- [ ] Réplicas: comprobar nombre de Windows, batería disponible y ausencia de controles o AAP no confirmados.
+- [ ] JieLi, GAIA, Sony, OnePlus Buds 4 y HUAWEI FreeBuds 4i: comprobar respectivamente la respuesta RCSP, la lectura del modo ANC, la notificación Fast Pair sobre RFCOMM, el handshake/ID de producto y el CRC de MBB, y que solo aparecen los controles confirmados.
+- [ ] Isla real: encender AirPods, un clon, Redmi y un auricular genérico; probar el primer emparejamiento, la ventana oculta, una conexión sin batería, la desconexión durante el aviso y el antirrebote. Comprobar el ajuste desde la bandeja y cerrar con clic, Escape o dejando que termine el aviso.
+- [ ] Probar desconexión y reconexión sin reiniciar la app tras más de 30 min de suspensión de Windows. Repetir en ambos estilos, Windows 10, multi-monitor, 144 Hz y escalas distintas. El ejecutable release de `dist/` no se ejecutó en estas pruebas.
+
+TOZO HT3, la caja anunciada como `TOZO NC20 Pro Box`, los SoundPEATS que no
+figuran en la tabla, Edifier y BES quedan fuera de esta versión.
+Otros modelos OPPO, realme, OnePlus, DIZO y Honor usan el modo de audio
+estándar hasta que haya respuestas verificadas para sus protocolos.
 
 ## Si la batería se ve mal
 
@@ -148,21 +200,31 @@ vez. El archivo es el que compilas tú o el que publica la acción de GitHub.
 ## Compilar
 
 ```
-cargo build --release --no-default-features
+cargo build --locked --release -p audifonos-baseus --features driver-tozo,driver-soundpeats,driver-redmi,driver-airpods,driver-generic,pop-island
 ```
 
-Sale en `target/release/AudifonosBaseus.exe`. El binario listo para usar está en
-`dist/AudifonosBaseus.exe`, con su SHA-256 en `dist/SHA256SUMS.txt`. Para
-desarrollo, `cargo run` y `cargo run --features mock -- --mock` para arrancar sin
-hardware. Añade `--debug` para guardar el tráfico BLE en
+El ejecutable sale en `target/release/` (o en `%CARGO_TARGET_DIR%\release` si has
+configurado esa variable). El paquete local y los artefactos de GitHub Actions
+incluyen `AudifonosBaseus.exe` y `SHA256SUMS.txt`; el binario no se versiona.
+Sin `--features` se compila Baseus, el modo de audio estándar y los iconos.
+Para quitar los iconos manteniendo Baseus, usa `--no-default-features --features driver-baseus`.
+Para simular sin hardware:
+`cargo run -p audifonos-baseus --features mock -- --mock`. Añade `--debug` para guardar el tráfico Bluetooth en
 `%APPDATA%\AudifonosBaseus\debug.log`.
+
+El simulador usa el primer driver registrado. Para ver la interfaz de TOZO o
+SoundPEATS con el simulador, ejecuta con `--no-default-features` y activa
+`mock,driver-tozo` o `mock,driver-soundpeats`, respectivamente.
+Con `--mock=audio` y `--mock=battery` puedes ver los dos estados del modo de
+audio estándar sin audífonos físicos.
 
 Comprobaciones:
 
 ```
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --features audifonos-baseus/mock
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
 ```
 
 En Windows con el toolchain MSVC no hace falta nada más. Con el toolchain GNU,
@@ -172,29 +234,47 @@ se incrusten en el exe.
 ## Publicar una versión
 
 El flujo `.github/workflows/release.yml` se dispara con un tag que empiece por
-`v`. Compila en `windows-latest`, genera `SHA256SUMS.txt` y publica el `.exe` y
-el checksum en GitHub Releases:
+`v`. Comprueba el límite de 8 000 000 bytes para Baseus, Baseus con Redmi,
+AirPods o genéricos, la isla sola, los iconos solos y la variante completa.
+Publica la variante completa sin simulación y su `SHA256SUMS.txt` en
+GitHub Releases:
 
 ```
 git tag v1.2.3
 git push --tags
 ```
 
-## Cómo está hecho
+## Añadir un driver
 
-- `crates/baseus-protocol`: tramas, comandos y decodificación, sin E/S.
-- `crates/baseus-transport`: GATT de WinRT en un hilo propio con Tokio,
-  reconexión con espera creciente.
-- `app`: egui/eframe, tema oscuro pintado a mano, bandeja con
-  `Shell_NotifyIconW`, instancia única y arranque automático.
+1. Implementa `Driver` y `Session` con `headphone-driver-api`. Declara el
+   modelo y su servicio, exige `requires_response()` y consulta el estado inicial.
+   La sesión interpreta tramas sin hacer E/S; solo anuncia los controles que
+   confirma el dispositivo.
+2. Registra el driver en `app/src/drivers.rs` bajo una feature opcional de
+   `app/Cargo.toml`. Si coinciden varios drivers, gana el primero registrado;
+   sin coincidencia, solo se intenta el modo de audio estándar.
+3. Prueba tramas completas, truncadas, erróneas y fragmentadas. Después de
+   confirmar modelo y protocolo, permite los cambios y confirma su resultado
+   por respuesta o lectura. Solo Baseus restaura ajustes al conectar. Usa
+   el simulador compartido para comprobar la interfaz sin hardware.
+
+## Añadir un icono de dispositivo
+
+Elige un SVG de una colección MIT, Apache-2.0 o CC0, registra su origen
+y conviértelo en una máscara alfa de 64 × 64 con `scripts/device-images.ps1`.
+El [catálogo y las licencias](assets/devices/README.md) describen el formato
+y cómo vincular la máscara al perfil. Si el dispositivo no tiene un perfil
+específico, usa la máscara genérica. Sin `device-images`, la isla conserva
+el dibujo anterior y la ventana no carga texturas de dispositivo.
 
 ## Rendimiento
 
-Medido en Windows 11 con el binario de `dist/`:
-
-- 6,2 MB el ejecutable, sin nada que instalar.
-- Alrededor de 46 MB de memoria privada.
-- Menos del 0,5 % de CPU con la ventana en reposo.
+La meta inicial de 25 MB no se alcanzó. El techo histórico de 29,01 MiB
+corresponde al *working set* privado en bandeja, medido tras 60 s con el mock.
+La muestra AAP de 29,07 MiB no permite atribuir unos 64 KiB al cliente:
+el mock no abre el puente. El [informe de conexión e iconos](docs/CIERRE-ISLA.md)
+registra las diferencias por driver, el coste aislado de la isla y los iconos,
+y compara el resultado final con la [línea base](BASELINE.md).
 
 ## Créditos
 
@@ -202,8 +282,10 @@ Este proyecto toma el protocolo documentado y las tramas de
 [baseus-desktop](https://github.com/elaxptr/baseus-desktop), publicado bajo
 licencia MIT, y las reescribe en Rust. La interfaz es propia.
 
+- TOZO: [lucaciuc/TOZO, `ef4e83b`](https://github.com/lucaciuc/TOZO/tree/ef4e83b96f49e66e360a3cc84077dd5175c5943a). Sin licencia visible en ese commit; solo se usaron los datos del protocolo.
+- SoundPEATS: [5h3rd1l/omapeats, `a9f869e`](https://github.com/5h3rd1l/omapeats/tree/a9f869e6f67b45e7d620b0c79cfd4354ec57f225), licencia MIT. Referencia de tramas y capturas para firmware `S28_20251231_v0.3.8`.
 - Rust y egui/eframe: MIT/Apache-2.0.
-- Icono: dibujado con un script propio, `scripts/make-icon.py`.
+- Iconos de Windows y de la ventana: `scripts/make-icon.py` los genera a partir de `app/assets/icon.png`.
 - Tipografías **Space Grotesk** y **JetBrains Mono**, bajo SIL Open Font
   License 1.1. Las licencias están en `app/assets/fonts/OFL-*.txt`.
 - Tipografía **Inter**, bajo SIL Open Font License 1.1. La licencia está en

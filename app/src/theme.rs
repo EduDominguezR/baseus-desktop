@@ -243,6 +243,13 @@ fn fonts() -> FontDefinitions {
     add("icons", ICONS_REGULAR);
     add("icons-bold", ICONS_BOLD);
 
+    fonts
+        .families
+        .insert(FontFamily::Proportional, vec!["space".to_owned()]);
+    fonts
+        .families
+        .insert(FontFamily::Monospace, vec!["mono".to_owned()]);
+
     // Both styles are registered from the start so switching never calls
     // set_fonts; the helpers pick the active family each frame.
     fonts
@@ -335,6 +342,46 @@ fn visuals(palette: &Palette, metrics: &Metrics) -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_fonts_cover_the_interface() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for family in ["hifi", "hifi-medium", "sonoma", "sonoma-medium"] {
+                    let font = FontId::new(13.0, named(family));
+                    assert!(
+                        fonts.has_glyphs(&font, "Audífonos · Cancelación · Batería · —"),
+                        "{family}"
+                    );
+                }
+                for family in [
+                    "hifi-number",
+                    "hifi-number-medium",
+                    "sonoma-number",
+                    "sonoma-number-medium",
+                ] {
+                    let font = FontId::new(13.0, named(family));
+                    assert!(fonts.has_glyphs(&font, "0123456789% —"), "{family}");
+                }
+                for family in ["icons", "icons-bold"] {
+                    let font = FontId::new(13.0, named(family));
+                    assert!(
+                        fonts.has_glyphs(
+                            &font,
+                            concat!(
+                                "\u{E2A6}\u{E45A}\u{E0A0}\u{EBBC}\u{EA9A}\u{E326}\u{E6A2}",
+                                "\u{E2DE}\u{E32A}\u{E4F6}\u{E0C2}\u{E0BA}\u{E182}\u{E26E}"
+                            )
+                        ),
+                        "{family}"
+                    );
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
 
     fn channel(value: u8) -> f32 {
         let value = f32::from(value) / 255.0;

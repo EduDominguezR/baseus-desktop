@@ -1,0 +1,13 @@
+[package]
+name = "soundpeats-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+gaia = []
+
+[dependencies]
+headphone-driver-api.workspace = true
